@@ -85,7 +85,7 @@ def test_forced_fallback_uses_existing_image_and_tool_branch_without_primary(tmp
 
     def fallback(messages, info):
         seen.append((messages, info))
-        assert {t.name for t in info.function_tools} == {"web_search", "read_url"}
+        assert {t.name for t in info.function_tools} == {"web_search", "read_url", "read_images"}
         assert any(
             getattr(item, "media_type", None) == "image/jpeg"
             for item in messages[0].parts[0].content

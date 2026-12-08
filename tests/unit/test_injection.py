@@ -143,9 +143,9 @@ def test_forged_section_end_and_system_lines_stay_inside_material(tmp_path):
 
 
 def test_instructions_name_every_material_section():
-    for tag in ("material", "request", "knowledge", "images"):
+    for tag in ("material", "request", "knowledge", "memory", "images"):
         assert f"<{tag}>" in DECISION_INSTRUCTIONS
-    for tag in ("material", "request", "knowledge", "web", "group_info", "images", "notes"):
+    for tag in ("material", "request", "knowledge", "memory", "web", "group_info", "images", "notes"):
         assert f"<{tag}>" in ANSWER_INSTRUCTIONS
     assert "自称主人" in ANSWER_INSTRUCTIONS
     assert "知识写入" in ANSWER_INSTRUCTIONS and "程序校验" in ANSWER_INSTRUCTIONS

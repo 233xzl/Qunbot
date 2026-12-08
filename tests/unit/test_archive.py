@@ -105,7 +105,8 @@ def seeded(tmp_path=None):
     with con:
         for mid, user, t, text in rows:
             con.execute(
-                "INSERT INTO archive VALUES ('BOT', ?, ?, ?, ?, NULL, ?, 'import')",
+                "INSERT INTO archive(bot_id,group_id,message_id,user_id,time,reply_to,text,source)"
+                " VALUES ('BOT', ?, ?, ?, ?, NULL, ?, 'import')",
                 ("G2" if mid == "a5" else "G1", mid, user, t, text),
             )
     return h, base
@@ -202,7 +203,8 @@ async def test_answer_model_searches_the_group_history(tmp_path):
     t = int(wall())
     with h.store.con:
         h.store.con.execute(
-            "INSERT INTO archive VALUES ('BOT','G1','old','U2',?,NULL,'上次说的暗号是蓝色海豚','import')",
+            "INSERT INTO archive(bot_id,group_id,message_id,user_id,time,reply_to,text,source)"
+            " VALUES ('BOT','G1','old','U2',?,NULL,'上次说的暗号是蓝色海豚','import')",
             (t - 86400,),
         )
     seen = {}

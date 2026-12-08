@@ -32,7 +32,7 @@ import tempfile
 from typing import Any, Callable
 
 from .cards import parse_card
-from .materials import neutralize
+from .materials import clean_speaker_name, extract_sender_name, neutralize
 
 TEXT_LIMIT = 500  # characters kept per archived message
 HIT_TEXT = 160  # characters shown per search hit
@@ -86,7 +86,7 @@ def segments_text(segments) -> tuple[str, str | None]:
     return text[:TEXT_LIMIT], reply
 
 
-def archive_row(message, platform_time, received_at, source):
+def archive_row(message, platform_time, received_at, source, *, sender_name: str = ""):
     text, reply = segments_text(message.segments)
     if not text:
         return None
@@ -102,6 +102,7 @@ def archive_row(message, platform_time, received_at, source):
         reply,
         text,
         source,
+        str(sender_name or "").strip()[:64] or None,
     )
 
 
@@ -328,7 +329,13 @@ def import_snowluma(
                 if not isinstance(t, (int, float)) or days is None or t < now - days * 86400:
                     report["skipped"]["retention"] += 1
                     continue
-                row = archive_row(message, int(t), None, "import")
+                row = archive_row(
+                    message,
+                    int(t),
+                    None,
+                    "import",
+                    sender_name=extract_sender_name(event),
+                )
                 if row is None:
                     report["skipped"]["no_text"] += 1
                     continue
@@ -363,14 +370,25 @@ def _flush(con, batch, groups, dry_run) -> None:
             ).fetchone()
             groups[row[1]]["inserted" if not exists else "duplicate"] += 1
     else:
+        has_member_names = bool(
+            con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_names'"
+            ).fetchone()
+        )
         with con:
             for row in batch:
                 n = con.execute(
                     "INSERT OR IGNORE INTO archive(bot_id,group_id,message_id,user_id,time,"
-                    "reply_to,text,source) VALUES (?,?,?,?,?,?,?,?)",
+                    "reply_to,text,source,sender_name) VALUES (?,?,?,?,?,?,?,?,?)",
                     row,
                 ).rowcount
                 groups[row[1]]["inserted" if n else "duplicate"] += 1
+                if has_member_names and row[8] and row[3] != row[0]:
+                    con.execute(
+                        "INSERT INTO member_names(bot_id,group_id,user_id,name,updated_at) "
+                        "VALUES (?,?,?,?,?) ON CONFLICT(bot_id,group_id,user_id) DO NOTHING",
+                        (row[0], row[1], row[3], row[8], float(row[4])),
+                    )
     batch.clear()
 
 
@@ -405,10 +423,32 @@ class HistoryTools:
         self.calls: list[dict] = []
 
     # labels ---------------------------------------------------------------------
-    def label(self, uid: str) -> str:
+    def _stored_name(self, uid: str) -> str:
+        try:
+            row = self.con.execute(
+                "SELECT name FROM member_names WHERE bot_id=? AND group_id=? AND user_id=?",
+                (self.bot_id, self.group_id, uid),
+            ).fetchone()
+            if row and row[0]:
+                return str(row[0])
+        except sqlite3.Error:
+            pass
+        return ""
+
+    def label(self, uid: str, raw_name: str = "") -> str:
         if uid not in self.labels:
+            used = set(self.labels.values())
+            cleaned = clean_speaker_name(raw_name or self._stored_name(uid), uid=uid)
+            if cleaned:
+                name = cleaned
+                if name in used:
+                    k = 2
+                    while f"{cleaned}#{k}" in used:
+                        k += 1
+                    name = f"{cleaned}#{k}"
+                self.labels[uid] = name
+                return self.labels[uid]
             letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-            used = {v for v in self.labels.values()}
             n = 0
             while True:
                 name = f"群友{letters[n % 26]}{'' if n < 26 else n // 26}"
@@ -426,7 +466,26 @@ class HistoryTools:
             return {self.asker_id}
         if s.startswith("机器人"):
             return {self.bot_id}
-        ids = {uid for uid, name in self.labels.items() if name == s}
+        lowered = s.casefold()
+        ids = {
+            uid
+            for uid, name in self.labels.items()
+            if name == s or name.casefold() == lowered
+        }
+        try:
+            rows = self.con.execute(
+                "SELECT DISTINCT user_id FROM archive WHERE bot_id=? AND group_id=?"
+                " AND sender_name IS NOT NULL AND lower(sender_name)=lower(?)",
+                (self.bot_id, self.group_id, s),
+            ).fetchall()
+            ids.update(str(r[0]) for r in rows if r[0])
+            mrows = self.con.execute(
+                "SELECT user_id FROM member_names WHERE bot_id=? AND group_id=? AND lower(name)=lower(?)",
+                (self.bot_id, self.group_id, s),
+            ).fetchall()
+            ids.update(str(r[0]) for r in mrows if r[0])
+        except sqlite3.Error:
+            pass
         return ids or set()
 
     def _ref(self, mid: str) -> str:
@@ -450,7 +509,8 @@ class HistoryTools:
 
     def _line(self, row, limit: int, mark: str = "") -> str:
         when = datetime.fromtimestamp(row["time"], _tz()).strftime("%Y-%m-%d %H:%M")
-        who = self.label(row["user_id"])
+        raw_name = row["sender_name"] if "sender_name" in row.keys() and row["sender_name"] else ""
+        who = self.label(row["user_id"], raw_name)
         bot = BOT_MARK if row["user_id"] == self.bot_id else ""
         reply = ""
         if row["reply_to"]:
@@ -505,7 +565,7 @@ class HistoryTools:
         if users is not None and not users:
             call["status"] = "bad_speaker"
             return (
-                "speaker 只能是“提问人”“机器人”或材料中出现的群友标签（如 群友A）；"
+                "speaker 只能是“提问人”“机器人”或本群已知的发言人名称/标签；"
                 "不确定是谁时留空。"
             )
         self.left["search"] -= 1

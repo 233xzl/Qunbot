@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from .policy import RuntimeLimits
 
 
-GROUP_TOOL_LIMITS = {"web_searches", "web_reads"}
+GROUP_TOOL_LIMITS = {"web_searches", "web_reads", "image_reads"}
 # Admission rate per group (`Orchestrator.submit`): at most `group_admit_max` admitted
 # requests per `group_admit_window_minutes`; 0 = no limit.
 GROUP_ADMIT_LIMITS = {"group_admit_window_minutes", "group_admit_max"}
@@ -114,6 +114,28 @@ ARCHIVE_GROUP_KEYS = {"enabled", "retention_days"}
 
 
 @dataclass(frozen=True)
+class MemorySpec:
+    """`[memory]` table: group background profiles, member profiles and long-term facts (`memory.py`)."""
+
+    enabled: bool = False
+    db_path: Path = Path("data/memory/memory.sqlite3")
+    interval_minutes: int = 240
+    min_messages: int = 50
+    daily_cost_cny: float = 1.0
+    max_facts_per_group: int = 60
+    searches: int = 3
+
+
+MEMORY_MINIMUMS = {
+    "interval_minutes": 5,
+    "min_messages": 5,
+    "max_facts_per_group": 5,
+    "searches": 0,
+}
+MEMORY_GROUP_KEYS = {"enabled", "interval_minutes", "min_messages"}
+
+
+@dataclass(frozen=True)
 class Settings:
     bot_id: str = "BOT"
     owner_id: str | None = "OWNER"
@@ -166,6 +188,7 @@ class Settings:
     runtime: RuntimeLimits = field(default_factory=RuntimeLimits)
     session: SessionSpec = field(default_factory=SessionSpec)
     archive: ArchiveSpec = field(default_factory=ArchiveSpec)
+    memory: MemorySpec = field(default_factory=MemorySpec)
     prompts: dict[str, str] = field(default_factory=dict, repr=False)
     group_profiles: dict = field(default_factory=dict, repr=False)
     credential_refs: dict = field(default_factory=dict, repr=False)
@@ -207,6 +230,13 @@ class Settings:
         profile = self.group_profiles.get(group_id, {})
         overrides = profile.get("archive") if profile.get("enabled") else None
         return replace(self.archive, **overrides) if overrides else self.archive
+
+    def memory_for_group(self, group_id) -> MemorySpec:
+        from dataclasses import replace
+
+        profile = self.group_profiles.get(group_id, {})
+        overrides = profile.get("memory") if profile.get("enabled") else None
+        return replace(self.memory, **overrides) if overrides else self.memory
 
     def for_group(self, group_id):
         from dataclasses import replace
@@ -493,8 +523,8 @@ def _model_roles(data: dict) -> dict[str, str]:
     roles = _table(data, "model_roles")
     models = _table(data, "models")
     for role, name in roles.items():
-        if role not in {"answer", "decision", "fallback"}:
-            raise ConfigError("model_roles: expected answer, decision or fallback")
+        if role not in {"answer", "decision", "fallback", "memory"}:
+            raise ConfigError("model_roles: expected answer, decision, fallback or memory")
         if not isinstance(name, str) or not isinstance(models.get(name), dict):
             raise ConfigError(f"model_roles.{role}: expected a configured model alias")
         if models[name].get("protocol") == "systemone":
@@ -598,6 +628,49 @@ def parse_archive(table: dict, prefix: str, base: ArchiveSpec, keys=None) -> Arc
     if values["searches"] > 10 or values["reads"] > 10:
         raise ConfigError(f"{prefix}.searches: expected at most 10 searches and 10 reads")
     return ArchiveSpec(enabled=enabled, **values)
+
+
+def parse_memory(
+    table: dict,
+    prefix: str,
+    base: MemorySpec,
+    keys=None,
+    *,
+    settings_path: Path | None = None,
+    schema_version: int = 0,
+) -> MemorySpec:
+    """`[memory]` or a group's `memory` override (`keys` = the fields it may set)."""
+    if not isinstance(table, dict):
+        raise ConfigError(f"{prefix}: expected a table")
+    for key in table:
+        if key not in (keys or MemorySpec.__dataclass_fields__):
+            raise ConfigError(f"{prefix}.{key}: unknown field")
+    enabled = table.get("enabled", base.enabled)
+    if type(enabled) is not bool:
+        raise ConfigError(f"{prefix}.enabled: expected a boolean")
+    values = {
+        key: _whole(table, key, getattr(base, key), prefix, minimum=minimum)
+        for key, minimum in MEMORY_MINIMUMS.items()
+    }
+    if values["searches"] > 10:
+        raise ConfigError(f"{prefix}.searches: expected at most 10 searches")
+    daily_cost = (
+        _price(table, "daily_cost_cny", prefix)
+        if "daily_cost_cny" in table
+        else base.daily_cost_cny
+    )
+    assert daily_cost is not None
+    db_path = base.db_path
+    if settings_path is not None:
+        default_raw = "data/memory/memory.sqlite3" if schema_version == 1 else "../data/memory/memory.sqlite3"
+        raw_path = table.get("db_path", default_raw)
+        if not isinstance(raw_path, str) or not raw_path:
+            raise ConfigError(f"{prefix}.db_path: expected a path")
+        resolved = Path(raw_path)
+        if not resolved.is_absolute():
+            resolved = (settings_path.resolve().parent / resolved).resolve()
+        db_path = resolved
+    return MemorySpec(enabled=enabled, db_path=db_path, daily_cost_cny=daily_cost, **values)
 
 
 def _models(data: dict, usd_cny: float = BillingSpec().usd_cny) -> dict[str, ModelSpec]:
@@ -875,6 +948,13 @@ def parse_settings(data: dict, path: Path) -> Settings:
         raise ConfigError("runtime.group_admit_window_minutes: expected at least 1")
     session = parse_session(_table(data, "session"), "session", SessionSpec())
     archive = parse_archive(_table(data, "archive"), "archive", ArchiveSpec())
+    memory = parse_memory(
+        _table(data, "memory"),
+        "memory",
+        MemorySpec(),
+        settings_path=path,
+        schema_version=data.get("schema_version", 0),
+    )
     identity, budgets, retention = (_table(data, n) for n in ("identity", "budgets", "retention"))
     r = Retention(
         **{
@@ -1007,6 +1087,7 @@ def parse_settings(data: dict, path: Path) -> Settings:
         runtime=limits,
         session=session,
         archive=archive,
+        memory=memory,
         prompts=data.get("_prompt_text", {}),
         credential_refs=data.get("credentials", {}),
     )

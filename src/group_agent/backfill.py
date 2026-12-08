@@ -22,6 +22,7 @@ from typing import Any
 
 from .contracts import Message
 from .gateway import GatewayError
+from .materials import extract_sender_name
 from .store import Store
 
 
@@ -152,7 +153,13 @@ class ReplyBackfill:
         if fetched.user_id in blocked:
             self._remember_failure(key)  # not collected; do not ask again soon
             return "blocked", None
-        seq, fresh = self.store.ingest(fetched, platform_time, self.clock(), source="backfill")
+        seq, fresh = self.store.ingest(
+            fetched,
+            platform_time,
+            self.clock(),
+            source="backfill",
+            sender_name=extract_sender_name(data),
+        )
         if fresh and self.on_stored is not None:
             self.on_stored(seq, fetched)
         return ("stored" if fresh else "duplicate"), fetched

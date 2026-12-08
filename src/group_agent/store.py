@@ -10,7 +10,7 @@ from .contracts import Message
 
 from . import received_groups
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 # v13 -> v14: the plain-text group chat archive (`archive.py`), a table of its own with its
 # own retention; nothing else references it.
 ARCHIVE_DDL = """
@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS archive (
     bot_id TEXT NOT NULL, group_id TEXT NOT NULL, message_id TEXT NOT NULL,
     user_id TEXT NOT NULL, time INTEGER NOT NULL, reply_to TEXT, text TEXT NOT NULL,
     source TEXT NOT NULL DEFAULT 'live' CHECK(source IN ('live', 'backfill', 'self_sync', 'import')),
+    sender_name TEXT,
     PRIMARY KEY(bot_id, group_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS archive_group_time ON archive(bot_id, group_id, time);
@@ -47,6 +48,7 @@ CREATE TABLE IF NOT EXISTS {name} (
     platform_time INTEGER, received_at REAL,
     source TEXT NOT NULL DEFAULT 'live' CHECK(source IN ('live', 'backfill', 'self_sync')),
     kind TEXT NOT NULL DEFAULT 'chat' CHECK(kind IN ('chat', 'owner_command')),
+    sender_name TEXT,
     UNIQUE(bot_id, group_id, message_id)
 );
 """
@@ -145,6 +147,11 @@ CREATE TABLE IF NOT EXISTS group_names (
 CREATE TABLE IF NOT EXISTS request_members (
     seq INTEGER PRIMARY KEY REFERENCES messages(seq) ON DELETE CASCADE, name TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS member_names (
+    bot_id TEXT NOT NULL, group_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    name TEXT NOT NULL, updated_at REAL NOT NULL,
+    PRIMARY KEY(bot_id, group_id, user_id)
+);
 CREATE INDEX IF NOT EXISTS usage_run ON usage_ledger(run_id);
 CREATE INDEX IF NOT EXISTS usage_time ON usage_ledger(created_at);
 CREATE INDEX IF NOT EXISTS runs_time ON runs(created_at);
@@ -237,6 +244,7 @@ MIGRATIONS = {
     11: "",
     12: "",
     13: "",
+    14: "",
     SCHEMA_VERSION: "",
 }
 # v9 -> v10 (owner remote control): new tables `control_state` / `control_events` (SCHEMA);
@@ -303,8 +311,8 @@ DROP TABLE _outbound_v4;
 
 
 ARCHIVE_INSERT = (
-    "INSERT OR IGNORE INTO archive(bot_id,group_id,message_id,user_id,time,reply_to,text,source)"
-    " VALUES (?,?,?,?,?,?,?,?)"
+    "INSERT OR IGNORE INTO archive(bot_id,group_id,message_id,user_id,time,reply_to,text,source,sender_name)"
+    " VALUES (?,?,?,?,?,?,?,?,?)"
 )
 
 
@@ -379,6 +387,22 @@ class Store:
                 "UPDATE usage_ledger SET group_id=(SELECT group_id FROM runs "
                 "WHERE runs.run_id=usage_ledger.run_id) WHERE group_id IS NULL;\n"
             )
+        if version < 15:
+            if version >= 7 and has_table("messages"):
+                cols = {r[1] for r in self.con.execute("PRAGMA table_info(messages)")}
+                if "sender_name" not in cols:
+                    rebuild += "ALTER TABLE messages ADD COLUMN sender_name TEXT;\n"
+                if has_table("request_members"):
+                    rebuild += (
+                        "UPDATE messages SET sender_name=(SELECT name FROM request_members "
+                        "WHERE request_members.seq=messages.seq) "
+                        "WHERE sender_name IS NULL AND EXISTS "
+                        "(SELECT 1 FROM request_members WHERE request_members.seq=messages.seq);\n"
+                    )
+            if has_table("archive"):
+                cols = {r[1] for r in self.con.execute("PRAGMA table_info(archive)")}
+                if "sender_name" not in cols:
+                    rebuild += "ALTER TABLE archive ADD COLUMN sender_name TEXT;\n"
         # Schema creation, migration and version bump succeed or roll back together.
         try:
             self.con.executescript(
@@ -401,16 +425,17 @@ class Store:
         self.con.close()
 
     def _insert_message(
-        self, message, platform_time, received_at, source, kind="chat"
+        self, message, platform_time, received_at, source, kind="chat", sender_name: str = ""
     ) -> tuple[int, bool]:
         if source not in MESSAGE_SOURCES:
             raise ValueError("unknown message source")
         if kind not in MESSAGE_KINDS:
             raise ValueError("unknown message kind")
+        clean_name = str(sender_name or "").strip()[:64] or None
         cursor = self.con.execute(
             "INSERT OR IGNORE INTO messages"
-            "(bot_id,group_id,message_id,user_id,segments,platform_time,received_at,source,kind)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
+            "(bot_id,group_id,message_id,user_id,segments,platform_time,received_at,source,kind,sender_name)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
             (
                 message.bot_id,
                 message.group_id,
@@ -421,9 +446,17 @@ class Store:
                 received_at,
                 source,
                 kind,
+                clean_name,
             ),
         )
         fresh = cursor.rowcount == 1
+        if clean_name and message.user_id != message.bot_id:
+            ts = received_at if received_at is not None else float(platform_time or 0)
+            self.con.execute(
+                "INSERT INTO member_names(bot_id,group_id,user_id,name,updated_at) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(bot_id,group_id,user_id) DO UPDATE SET name=excluded.name, updated_at=excluded.updated_at",
+                (message.bot_id, message.group_id, message.user_id, clean_name, ts),
+            )
         if fresh and source == "live" and message.user_id != message.bot_id:
             received_groups.observe(self.con, message.bot_id, message.group_id, received_at)
         policy = self.archive_policy
@@ -431,7 +464,9 @@ class Store:
             if policy(message.bot_id, message.group_id, message.user_id):
                 from .archive import archive_row
 
-                row = archive_row(message, platform_time, received_at, source)
+                row = archive_row(
+                    message, platform_time, received_at, source, sender_name=clean_name or ""
+                )
                 if row is not None:
                     self.con.execute(ARCHIVE_INSERT, row)
         row = self.con.execute(
@@ -440,6 +475,17 @@ class Store:
         ).fetchone()
         return row[0], fresh
 
+    def member_names_for(self, bot_id: str, group_id: str, user_ids) -> dict[str, str]:
+        ids = [str(u) for u in set(user_ids) if u]
+        if not ids:
+            return {}
+        marks = ",".join("?" * len(ids))
+        rows = self.con.execute(
+            f"SELECT user_id, name FROM member_names WHERE bot_id=? AND group_id=? AND user_id IN ({marks})",
+            (bot_id, group_id, *ids),
+        ).fetchall()
+        return {r[0]: r[1] for r in rows if r[1]}
+
     def ingest(
         self,
         message: Message,
@@ -447,13 +493,17 @@ class Store:
         received_at: float | None = None,
         source: str = "live",
         kind: str = "chat",
+        *,
+        sender_name: str = "",
     ) -> tuple[int, bool]:
         """Insert once per (bot, group, message). A recall tombstone also blocks re-insertion.
         `kind` "owner_command" stores an owner command message already flagged."""
         if source not in MESSAGE_SOURCES:
             raise ValueError("unknown message source")
         with self.con:
-            return self._insert_message(message, platform_time, received_at, source, kind)
+            return self._insert_message(
+                message, platform_time, received_at, source, kind, sender_name=sender_name
+            )
 
     def ingest_request(
         self,
@@ -474,7 +524,9 @@ class Store:
             are true.
         """
         with self.con:
-            seq, fresh = self._insert_message(message, platform_time, received_at, "live")
+            seq, fresh = self._insert_message(
+                message, platform_time, received_at, "live", sender_name=member_name
+            )
             if not fresh:
                 return seq, False, False
             if member_name:

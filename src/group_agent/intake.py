@@ -37,6 +37,7 @@ from .gateway import (
     RecallEvent,
     parse_event,
 )
+from .materials import extract_sender_name
 from .store import Store
 
 
@@ -127,15 +128,15 @@ class EventIntake:
         if message.group_id in snapshot.collection_off_groups and not candidate:
             return IntakeResult("ignored_collection_off", message)
         received_at = self.clock()
+        name = extract_sender_name(event)
         if candidate:
-            sender = event.get("sender")
-            names = (sender.get("card"), sender.get("nickname")) if isinstance(sender, dict) else ()
-            name = next((v.strip() for v in names if isinstance(v, str) and v.strip()), "")
             seq, fresh, requested = self.store.ingest_request(
                 message, parsed.platform_time, received_at, member_name=name
             )
         else:
-            seq, fresh = self.store.ingest(message, parsed.platform_time, received_at)
+            seq, fresh = self.store.ingest(
+                message, parsed.platform_time, received_at, sender_name=name
+            )
             requested = False
         if not fresh:
             return IntakeResult("duplicate", message, seq)

@@ -32,7 +32,7 @@ import unicodedata
 from typing import Any
 
 # Section tags this code may emit; anything else is a programming error.
-SECTIONS = frozenset({"material", "request", "knowledge", "web", "group_info", "images", "notes"})
+SECTIONS = frozenset({"material", "request", "knowledge", "memory", "web", "group_info", "images", "notes"})
 # Continuation prefix for multi-line chat material.
 MESSAGE_CONTINUATION = "\n  ｜"
 
@@ -41,6 +41,7 @@ _BRACKETS = str.maketrans({"<": "＜", ">": "＞", "﹤": "＜", "﹥": "＞"})
 # Markers written by the renderers; material gets a full-width look-alike instead.
 _MARKERS = re.compile(r"\[\s*(?=#|来源|图片|分享卡片|卡片|转发)")
 _SELF_LABEL = re.compile(r"机器人\s*[（(]\s*你\s*[）)]")
+_ACCOUNT_RE = re.compile(r"(?<!\d)\d{5,12}(?!\d)")
 
 
 def _visible(ch: str) -> bool:
@@ -70,6 +71,38 @@ def neutralize(
     if continuation != "\n":
         s = s.replace("\n", continuation)
     return s
+
+
+def clean_speaker_name(raw: Any, *, uid: str = "", limit: int = 24) -> str:
+    """Sanitise a group card or nickname for prompt transcript heads (SEC-01, GRP-01)."""
+    s = neutralize(raw, single_line=True, limit=limit).strip()
+    if not s or (len(uid) >= 3 and uid in s):
+        return ""
+    s = _ACCOUNT_RE.sub("", s).strip()
+    if not s:
+        return ""
+    for old, new in ((":", "·"), ("：", "·"), ("@", "＠"), ("[", "［"), ("]", "］"), ("#", "＃")):
+        s = s.replace(old, new)
+    s = s.strip(" -_")
+    if not s:
+        return ""
+    if s.startswith("机器人") or s.casefold() in ("system", "系统", "提问人", "本次提问人"):
+        return f"昵称·{s}"
+    return s
+
+
+def extract_sender_name(event: Any) -> str:
+    """Extract raw display name (card, then nickname) from an OneBot event/sender dict."""
+    if not isinstance(event, dict):
+        return ""
+    sender = event.get("sender")
+    if not isinstance(sender, dict):
+        return ""
+    for key in ("card", "nickname"):
+        val = sender.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:64]
+    return ""
 
 
 def section(tag: str, body: str, intro: str = "") -> str:

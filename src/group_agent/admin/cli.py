@@ -64,6 +64,8 @@ def main(argv=None):
     for name in ("init", "reset-key", "serve", "deploy", "start", "restart", "stop", "status"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--instance", type=Path, required=True)
+        if name == "start":
+            cmd.add_argument("--open", action="store_true", help="启动后打开本机管理台")
         if name == "init":
             cmd.add_argument("--settings", type=Path, help="导入已有配置，保留其数据路径")
         if name in {"serve", "deploy", "start"}:
@@ -88,6 +90,14 @@ def main(argv=None):
             from .background import manage
 
             print(manage(args))
+            if getattr(args, "open", False):
+                import webbrowser
+                from .background import address, read_state
+
+                state = read_state(args.instance.resolve() / "private" / "background")
+                url = address(state)
+                if not webbrowser.open(url):
+                    raise ConfigError(f"请在浏览器中打开 {url}")
         else:
             args.host = args.host or "127.0.0.1"
             args.port = 8765 if args.port is None else args.port

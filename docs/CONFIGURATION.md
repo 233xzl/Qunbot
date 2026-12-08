@@ -23,12 +23,13 @@ CLI 发布的版本在下次受控启动时采用。管理台支持在线应用�
 | `identity` | bot/owner、群与用户黑名单 | Admission / Intake / 发布前复查 |
 | `agent` | 工具循环、必要判断、思考策略、同模型重试、`web_enabled=true` | `build_live_config`、LiveAgent、实时回放 |
 | `connections` | 协议、地址、认证引用、Vertex 连接参数 | 合并到 ModelSpec，再交协议适配器 |
-| `models` / `model_roles` | 型号、报价、超时、参数；answer/decision/fallback | 生成、回退、熔断、用量计价 |
+| `models` / `model_roles` | 型号、报价、超时、参数；answer/decision/fallback/memory | 生成、回退、熔断、记忆提炼、用量计价 |
 | `web` | search/fetch 和备用；独立搜索、读取价格 | WebBackends / GeminiSearchClient |
 | `prompts` | persona、evidence、reply_contract、decision、tool_decision、search 的文件路径 | `prompt_options`、模型调用、搜索客户端 |
 | `budgets` | 总期限 120 秒、上下文上限 80 条、每日普通用户上限 ¥3 | Settings.limits / RunFlow / UsageLedger |
-| `runtime` | 全局/用户并发 4/2、队列 32/4、3 搜 5 读、工具超时 25 秒、结束预留 30 秒、80%/100% 闸门；每群受理频率 `group_admit_max` / `group_admit_window_minutes`（默认不限、10 分钟，决定多少提问被回答）；发送限速 `group_min_interval_seconds` / `group_per_minute` / `account_per_minute`（同群间隔 2 秒、每群每分钟 10 条、账号所有群合计每分钟 20 条，只让已生成的消息排队顺延，不拒绝提问） | 调度、发送限速、工具预算、每日预算判断、受理频率 |
+| `runtime` | 全局/用户并发 4/2、队列 32/4、3 搜 5 读 8 图、工具超时 25 秒、结束预留 30 秒、80%/100% 闸门；每群受理频率 `group_admit_max` / `group_admit_window_minutes`（默认不限、10 分钟，决定多少提问被回答）；发送限速 `group_min_interval_seconds` / `group_per_minute` / `account_per_minute`（同群间隔 2 秒、每群每分钟 10 条、账号所有群合计每分钟 20 条，只让已生成的消息排队顺延，不拒绝提问） | 调度、发送限速、工具预算、每日预算判断、受理频率 |
 | `archive` | 群聊文字归档，默认关闭；保留 180 天，每次提问最多搜索 3 次、读取 5 次 | 消息入库、`archive.HistoryTools`、清理计划 |
+| `memory` | 群背景画像、群成员画像与长期记忆，默认关闭；定时增量提炼、独立日预算、`search_group_memory` 检索 | `MemoryStore`、`MemoryExtractor`、LiveAgent 回答与管理台 |
 | `session` | 群会话模式，默认关闭；闲置 20 分钟、上一轮 8,000 token 或满 120 分钟后重开一段；每轮最多带入 40 条新群消息 | LiveAgent 回答请求、`session.SessionManager` |
 | `collection` / `retention` | 采集、媒体下载；24 小时普通消息、7 天关联消息、2 GB 媒体 | MediaCollector / 清理计划与执行 |
 | `serve` / `shadow` / `knowledge` | 数据路径、发送、自同步、失败回复、表情与主人控制 | 运行入口、各业务存储 |
@@ -51,7 +52,13 @@ CLI 发布的版本在下次受控启动时采用。管理台支持在线应用�
 
 已有的 SnowLuma 历史可一次导入：`qunbot archive import --instance <实例>`（加 `--dry-run` 只统计）。导入经 SQLite 备份接口复制 SnowLuma 的 `messages.db`，在副本上读取，按群号和消息号去重，跳过未开启归档的群、屏蔽成员、超过保留期的消息和消息库中已记录为撤回的消息，运行中的服务不受影响。SnowLuma 不记录群消息撤回，Qunbot 开始记录之前被撤回的消息无法识别，导入后可用 `archive clear` 删除。
 
-**连续对话接续。** `session.compaction` 默认为 `off`：一段达到 `max_tokens` 或 `max_age_minutes` 后，下一次提问从零开始。设为 `recent` 后，只要群里的对话仍在进行（距上一轮不超过 `idle_minutes`），达到上限时不再从零开始：新的一段先带上最近 `carry_turns` 轮（默认 2）的提问、已发出的回答、被引用的消息和仍可读取的图片，群友标签和编号保持不变，然后照常往后接。这部分由程序整理，不额外调用模型。距上一轮不超过 `hot_seconds`（默认 180 秒）时缓存仍有效，会话可以越过 `max_tokens` 继续增长，直到 `hard_max_tokens`（默认 12000）才整理。闲置超过 `idle_minutes`、撤回或屏蔽段内消息、配置变化时，仍从零开始。
+**连续对话接续。** `session.compaction` 默认为 `off`：一段达到 `max_tokens` 或 `max_age_minutes` 后，下一次提问从零开始。设为 `recent` 后，只要群里的对话仍在进行（距上一轮不超过 `idle_minutes`），达到上限时不再从零开始：新的一段先带上最近 `carry_turns` 轮（默认 2）的提问、已发出的回答、被引用的消息和仍可读取的图片，群友称呼和编号保持不变，然后照常往后接。这部分由程序整理，不额外调用模型。距上一轮不超过 `hot_seconds`（默认 180 秒）时缓存仍有效，会话可以越过 `max_tokens` 继续增长，直到 `hard_max_tokens`（默认 12000）才整理。闲置超过 `idle_minutes`、撤回或屏蔽段内消息、配置变化时，仍从零开始。
+
+**按需读图（`read_images`）。** 提问或直接引用包含 1–2 张普通图片时，首轮直接附带在用户消息中；合并转发多图、上下文附图及卡片封面图仅编入图片编号清单，由回答模型按需调用 `read_images` 工具批量查看，单次请求最多工具读图 `runtime.image_reads` 张（默认 8，填 `0` 关闭，可在 `group_profiles.<群号>.runtime` 覆盖）。超长截图或开启高清模式时自动分段或放大尺寸。
+
+**卡片、B 站链接与实名上下文。** 分享卡片支持通用 JSON 与 XML 结构解析并在合并转发中展开；B 站视频链接补充标签、分 P 标题、封面图与置顶/高赞热评线索，B 站非视频链接自动回退到网页读取。消息与归档保存成员群名片/昵称快照，提示词中按群友实名展示并对同群重名附加后缀区分，回复继续禁止输出真实 QQ 号。
+
+**长期记忆与群画像（`[memory]`）。** 默认关闭。开启后在独立数据库 `memory.db_path`（默认 `data/memory/memory.sqlite3`）按群保存群背景画像（主题、群内黑话、氛围与人工备注）、群成员画像（常用称呼、偏好与印象）和群长期记忆条目。后台定时任务每隔 `interval_minutes` 分钟检查一次，当某群新增有效聊天达到 `min_messages` 条且未超出 `daily_cost_cny` 日预算时，调用 `model_roles.memory` 指定的模型（未设时回退 `decision` / `answer`）增量提炼并更新，人工锁定的条目与手写备注不会被覆盖。回答时在 `<memory>` 数据分区按需注入本群背景画像、涉及成员画像及最相关记忆，并提供 `search_group_memory` 工具（单次最多调用 `searches` 次）。群个性化可在 `group_profiles.<群号>.memory` 中覆盖 `enabled`、`interval_minutes` 和 `min_messages`。
 
 上下文方案 C 的规则集合、框架权限、工具 schema、模型工具循环的内部轮次上限仍由代码定义。`runtime` 不开放尚未接入在线行为的 `moderation_threshold`、`retention_days`；原文保留使用 `retention`。工具次数可设为 0，其余数量/期限为正数；工具执行同时受总期限和模型轮次上限约束。
 

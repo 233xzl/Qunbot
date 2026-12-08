@@ -190,7 +190,9 @@ def _compact_record(record: dict) -> dict:
             keep[key] = {"status": record[key].get("status")}
     if record.get("material"):
         keep["material"] = {
-            k: v for k, v in record["material"].items() if k not in ("image_labels", "anchor_id")
+            k: v
+            for k, v in record["material"].items()
+            if k not in ("image_labels", "image_catalog", "anchor_id")
         }
     return keep
 
@@ -793,7 +795,14 @@ class Orchestrator(RunFlow):
         t = row["platform_time"]
         if t is None and row["received_at"] is not None:
             t = int(row["received_at"])
-        return {
+        sender_name = (
+            row["sender_name"] if "sender_name" in row.keys() and row["sender_name"] else ""
+        )
+        if not sender_name and row["user_id"] != row["bot_id"]:
+            sender_name = self.store.member_names_for(
+                row["bot_id"], row["group_id"], (row["user_id"],)
+            ).get(row["user_id"], "")
+        ev = {
             "post_type": "message",
             "message_type": "group",
             "self_id": row["bot_id"],
@@ -803,6 +812,9 @@ class Orchestrator(RunFlow):
             "time": t,
             "message": segments,
         }
+        if sender_name:
+            ev["sender"] = {"card": sender_name}
+        return ev
 
     def history_events(self, m: Message, seq: int) -> list[tuple[Message, dict | None]]:
         anchor = self.store.message_row(seq)

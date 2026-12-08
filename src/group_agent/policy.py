@@ -26,6 +26,7 @@ class RuntimeLimits:
     # WEB-03 / D-11: per-run tool budget and per-call timeout.
     web_searches: int = 3
     web_reads: int = 5
+    image_reads: int = 8
     tool_timeout_seconds: float = 25
     finish_reserve_seconds: float = 30  # final no-tool step (25 s) + send reserve
     # Context: history cap in messages; degraded mode keeps fewer (proposal, RUN-10).

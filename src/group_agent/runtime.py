@@ -60,6 +60,7 @@ IMMEDIATE = {
     "web_enabled",
     "live_send",
     "archive",
+    "memory",
 }
 NEXT_RUN = {
     "group_profiles",
@@ -123,6 +124,8 @@ def application_plan(before, after):
             mode = "next_cleanup"
         if key == "live_send" and after.live_send and not before.live_send:
             mode = "maintenance"
+        if key == "memory.db_path":
+            mode = "maintenance"
         if top == "credential_refs" and "SNOWLUMA_" in key:
             mode = "maintenance"
         changes.append({"field": key, "apply": mode})
@@ -151,6 +154,8 @@ class ServeSession:
         pause.reload()
         self.media_root, self.dry_models, self.web, self.log = media_root, dry_models, web, log
         self.offline = offline
+        self.memory = getattr(config, "memory", None)
+        self.memory_extractor = None
         if holder["live"]:
             holder["live"].set_pause_gate(pause.is_paused)
             holder["live"].enabled = lambda: self.settings.live_send
@@ -266,6 +271,7 @@ class ServeSession:
             group_info=previous.group_info,
             knowledge_path=None,
             knowledge=previous.knowledge,
+            memory=self.memory,
             log=self.log,
             previous=previous,
             reuse_web=same_web,

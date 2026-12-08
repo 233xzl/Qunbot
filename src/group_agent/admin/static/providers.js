@@ -38,7 +38,7 @@ function modelRoles() {
     );
   return panel(
     "模型用途",
-    `<div class="grid2">${["answer", "decision", "fallback"]
+    `<div class="grid2">${["answer", "decision", "fallback", "memory"]
       .map((r) => {
         const v = roles[r] || "";
         return `<label class="field">${esc(settingsText.label(["model_roles", r]))}<select data-path="${esc(JSON.stringify(["model_roles", r]))}"><option value="">使用默认设置</option>${names.map((n) => `<option value="${esc(n)}" ${n === v ? "selected" : ""}>${esc(n)}</option>`).join("")}</select></label>`;

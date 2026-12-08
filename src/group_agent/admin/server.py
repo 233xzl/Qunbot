@@ -18,6 +18,7 @@ from .. import received_groups
 from ..config import ConfigError, MODELS_SCALARS, _models
 from ..config_service import ConfigService, load_bundle, materialize, schema
 from ..credentials import prepare_provider_keys
+from ..memory import MemoryStore
 from ..runtime import RuntimeController, application_plan
 from . import monitor
 from .auth import Auth
@@ -34,6 +35,7 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
         overrides = {
             "serve.db_path": str(instance / "demo" / "agent.sqlite3"),
             "knowledge.db_path": str(instance / "demo" / "knowledge.sqlite3"),
+            "memory.db_path": str(instance / "demo" / "memory.sqlite3"),
             "billing.db_path": str(instance / "demo" / "billing.sqlite3"),
             "collection.media_dir": str(instance / "demo" / "media"),
             "serve.live_send": False,
@@ -402,7 +404,176 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
 
     def storage_paths():
         s = controller.settings
-        return {"messages": s.serve_db, "knowledge": s.knowledge_db, "billing": s.billing.db_path}
+        return {
+            "messages": s.serve_db,
+            "knowledge": s.knowledge_db,
+            "memory": s.memory.db_path,
+            "billing": s.billing.db_path,
+        }
+
+    @contextmanager
+    def open_memory():
+        live_mem = getattr(controller.session, "memory", None) if controller.session else None
+        if live_mem is not None:
+            yield live_mem
+            return
+        store = MemoryStore(controller.settings.memory.db_path)
+        try:
+            yield store
+        finally:
+            store.close()
+
+    @app.get("/api/memory/groups")
+    def memory_groups():
+        s = controller.settings
+        ids: set[str] = set(s.group_profiles.keys())
+        directory: dict[str, str] = {}
+        with database() as con:
+            if con is not None:
+                directory = monitor.names(con, s.bot_id)
+                for q in (
+                    "SELECT DISTINCT group_id FROM runs WHERE group_id IS NOT NULL",
+                    "SELECT DISTINCT group_id FROM messages WHERE bot_id=?",
+                ):
+                    try:
+                        args = () if "runs" in q else (s.bot_id,)
+                        for row in con.execute(q, args).fetchall():
+                            if row[0]:
+                                ids.add(str(row[0]))
+                    except sqlite3.Error:
+                        pass
+        with open_memory() as ms:
+            ids.update(ms.known_groups())
+            if demo and not ids:
+                ids.add("DEMO")
+            blocked = s.blocked_users
+            out = []
+            for gid in sorted(ids - s.blocked_groups):
+                out.append(
+                    {
+                        "group_id": gid,
+                        "name": monitor.group_title(gid, directory),
+                        "enabled": s.memory_for_group(gid).enabled,
+                        "extraction": ms.extraction_status(gid),
+                        "member_count": len(ms.list_member_profiles(gid, blocked_users=blocked)),
+                        "fact_count": len(ms.list_facts(gid, blocked_users=blocked)),
+                    }
+                )
+            return out
+
+    @app.get("/api/memory/{gid}")
+    def memory_detail(gid: str):
+        s = controller.settings
+        blocked = s.blocked_users
+        known_members = []
+        with database() as con:
+            if con is not None:
+                try:
+                    mrows = con.execute(
+                        "SELECT user_id, name FROM member_names WHERE bot_id=? AND group_id=? ORDER BY updated_at DESC",
+                        (s.bot_id, gid),
+                    ).fetchall()
+                    known_members = [
+                        {"user_id": str(r[0]), "name": str(r[1])}
+                        for r in mrows
+                        if str(r[0]) not in blocked and r[1]
+                    ]
+                except sqlite3.Error:
+                    known_members = []
+        with open_memory() as ms:
+            return {
+                "group_id": gid,
+                "enabled": s.memory_for_group(gid).enabled,
+                "engine_running": bool(controller.session),
+                "profile": ms.get_group_profile(gid),
+                "members": ms.list_member_profiles(gid, blocked_users=blocked),
+                "facts": ms.list_facts(gid, blocked_users=blocked),
+                "extraction": ms.extraction_status(gid),
+                "known_members": known_members,
+            }
+
+    @app.post("/api/memory/{gid}/profile")
+    async def memory_save_profile(gid: str, request: Request):
+        data = await body(request)
+        with open_memory() as ms:
+            ms.upsert_group_profile(
+                gid,
+                summary=str(data.get("summary", "")),
+                topics=str(data.get("topics", "")),
+                style_notes=str(data.get("style_notes", "")),
+                manual_notes=str(data.get("manual_notes", "")),
+                locked=bool(data.get("locked", False)),
+                source="manual",
+            )
+            return {"ok": True, "profile": ms.get_group_profile(gid)}
+
+    @app.post("/api/memory/{gid}/members")
+    async def memory_save_member(gid: str, request: Request):
+        data = await body(request)
+        uid = str(data.get("user_id", "")).strip()[:64]
+        if not uid:
+            raise ConfigError("请填写或选择成员账号")
+        with open_memory() as ms:
+            ms.upsert_member_profile(
+                gid,
+                uid,
+                display_name=str(data.get("display_name", "")),
+                summary=str(data.get("summary", "")),
+                tags=str(data.get("tags", "")),
+                manual_notes=str(data.get("manual_notes", "")),
+                locked=bool(data.get("locked", False)),
+                source="manual",
+            )
+            return {"ok": True}
+
+    @app.post("/api/memory/{gid}/members/delete")
+    async def memory_delete_member(gid: str, request: Request):
+        data = await body(request)
+        uid = str(data.get("user_id", "")).strip()
+        if not uid:
+            raise ConfigError("缺少成员账号")
+        with open_memory() as ms:
+            return {"ok": ms.delete_member_profile(gid, uid)}
+
+    @app.post("/api/memory/{gid}/facts")
+    async def memory_save_fact(gid: str, request: Request):
+        data = await body(request)
+        content = str(data.get("content", "")).strip()
+        if not content:
+            raise ConfigError("请填写记忆内容")
+        raw_fid = data.get("fact_id")
+        fact_id = int(raw_fid) if raw_fid not in (None, "") else None
+        subj_uid = str(data.get("subject_user_id") or "").strip() or None
+        with open_memory() as ms:
+            fid = ms.save_fact(
+                gid,
+                content=content,
+                category=str(data.get("category", "event")),
+                subject_user_id=subj_uid,
+                subject_name=str(data.get("subject_name", "")),
+                fact_id=fact_id,
+                locked=bool(data.get("locked", True)),
+                source="manual",
+                max_facts=controller.settings.memory.max_facts_per_group,
+            )
+            if fid is None:
+                raise ConfigError("记忆内容无效或目标不存在")
+            return {"ok": True, "fact_id": fid}
+
+    @app.post("/api/memory/{gid}/facts/delete")
+    async def memory_delete_fact(gid: str, request: Request):
+        data = await body(request)
+        if data.get("fact_id") is None:
+            raise ConfigError("缺少记忆编号")
+        with open_memory() as ms:
+            return {"ok": ms.delete_fact(gid, int(data["fact_id"]))}
+
+    @app.post("/api/memory/{gid}/extract")
+    async def memory_extract(gid: str):
+        extractor = getattr(controller.session, "memory_extractor", None) if controller.session else None
+        if extractor is None:
+            raise ConfigError("请先启动引擎再执行提炼")
+        return await extractor.extract_group(gid, manual=True)
 
     @app.get("/api/storage")
     async def storage():

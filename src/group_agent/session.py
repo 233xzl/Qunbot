@@ -43,7 +43,7 @@ from uuid import uuid4
 from .config import SessionSpec
 
 # Bump when the session rendering changes: old sessions restart instead of mixing styles.
-RENDER_VERSION = "session-1"
+RENDER_VERSION = "session-2"
 BOT_LABEL = "机器人（你）"
 CARRIED_ANSWER_CHARS = 600
 
@@ -123,6 +123,8 @@ class GroupSession:
     numbers: dict[str, int] = field(default_factory=dict)  # message id -> n of #m<n>
     next_number: int = 1
     known: set[str] = field(default_factory=set)  # message ids shown in committed turns
+    attached_images: set[tuple[str, int]] = field(default_factory=set)  # (mid, seg_idx) actually attached
+    memory_revision: int = 0
     users: set[str] = field(default_factory=set)  # authors of known messages
     answer_ids: set[str] = field(default_factory=set)  # QQ ids of committed answers
     cutoff_time: float | None = None  # production time of the last turn's newest message
@@ -148,11 +150,15 @@ class SessionView:
     answer_ids: frozenset[str]
     cutoff_time: float | None
     spec: SessionSpec
+    attached_images: frozenset[tuple[str, int]] = frozenset()
+    memory_revision: int = 0
     carry: list[dict] = field(default_factory=list)  # first turn of a compacted segment
     # Filled by the run while rendering / answering.
     request: dict | None = None  # the request event of this turn
     quoted: tuple[dict, ...] = ()
     shown: set[str] = field(default_factory=set)  # message ids rendered in this turn
+    shown_images: set[tuple[str, int]] = field(default_factory=set)
+    shown_memory_revision: int | None = None
     shown_users: set[str] = field(default_factory=set)
     shown_until: float | None = None
     messages: list | None = None  # complete history after a successful session answer
@@ -240,6 +246,8 @@ class SessionManager:
             next_number=current.next_number,
             # A compacted segment's first turn shows its carried messages afresh.
             known=frozenset(current.known) if current.version else frozenset(),
+            attached_images=frozenset(current.attached_images) if current.version else frozenset(),
+            memory_revision=current.memory_revision if current.version else 0,
             answer_ids=frozenset(current.answer_ids),
             cutoff_time=current.cutoff_time,
             spec=spec,
@@ -269,6 +277,9 @@ class SessionManager:
         current.labels, current.names = view.labels, view.names
         current.numbers, current.next_number = view.numbers, view.next_number
         current.known = set(view.known) | view.shown
+        current.attached_images = set(view.attached_images) | view.shown_images
+        if view.shown_memory_revision is not None:
+            current.memory_revision = view.shown_memory_revision
         current.users |= view.shown_users
         if answer_id:
             current.answer_ids = set(current.answer_ids) | {answer_id}

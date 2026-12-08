@@ -32,7 +32,8 @@ from .models import BudgetExceeded, CallRecord, Ledger, Usage
 from .policy import RuntimeLimits, ToolBudget, tool_timeout
 
 DEEPSEEK_WEB_BASE = "https://api.deepseek.com"
-BILIBILI_VIEW_API = "https://api.bilibili.com/x/web-interface/view"
+BILIBILI_VIEW_API = "https://api.bilibili.com/x/web-interface/view/detail"
+BILIBILI_REPLY_API = "https://api.bilibili.com/x/v2/reply"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"
@@ -458,6 +459,7 @@ class WebTool:
     supplement: Any = None
     supplement_min_seconds: float = 15.0
     supplement_breaker: SupplementBreaker | None = None
+    on_cover_image: Callable[[str, str], str | None] | None = None
     calls: list[dict] = field(default_factory=list)
     records: list[CallRecord] = field(default_factory=list)
     sources: list[dict] = field(default_factory=list)
@@ -876,7 +878,7 @@ class WebTool:
         return await self._call("short_link_expand", url, {"url": url}, work, billed=False)
 
     async def bilibili_video(self, url: str) -> dict | None:
-        """LINK-01: expand b23.tv, then the public video info API (title, desc, owner, ...)."""
+        """LINK-01: expand b23.tv, then the public video info API (detail, tags, comments)."""
         target = url
         if is_short_link(url):
             target = await self.expand_short_link(url) or ""
@@ -898,14 +900,98 @@ class WebTool:
             body = json.loads(result.body.decode("utf-8", "replace"))
             if body.get("code") != 0 or not isinstance(body.get("data"), dict):
                 raise WebError(f"api_code_{body.get('code')}")
-            d = body["data"]
+            raw_data = body["data"]
+            if isinstance(raw_data.get("View"), dict):
+                d = raw_data["View"]
+                raw_tags = raw_data.get("Tags") or []
+                raw_reply = raw_data.get("Reply") or {}
+            else:
+                d = raw_data
+                raw_tags = []
+                raw_reply = {}
+            raw_aid = d.get("aid")
+            aid = (
+                int(raw_aid)
+                if isinstance(raw_aid, int) and not isinstance(raw_aid, bool) and raw_aid > 0
+                else (int(raw_aid) if isinstance(raw_aid, str) and raw_aid.isdigit() else 0)
+            )
+            pic = str(d.get("pic") or "").strip()
+            if pic.startswith("http://"):
+                pic = "https://" + pic[7:]
+            elif not pic.startswith("https://"):
+                pic = ""
+            tags = [
+                str(t.get("tag_name") or "").strip()[:40]
+                for t in raw_tags
+                if isinstance(t, dict) and str(t.get("tag_name") or "").strip()
+            ][:10]
+            raw_pages = d.get("pages") if isinstance(d.get("pages"), list) else []
+            pages = (
+                [
+                    str(p.get("part") or "").strip()[:80]
+                    for p in raw_pages
+                    if isinstance(p, dict) and str(p.get("part") or "").strip()
+                ][:10]
+                if len(raw_pages) > 1
+                else []
+            )
+            stat = d.get("stat") if isinstance(d.get("stat"), dict) else {}
+            pinned = ""
+            hot_comments: list[str] = []
+            if aid > 0:
+                try:
+                    r_rep = await self.http.get(
+                        BILIBILI_REPLY_API,
+                        min(5.0, timeout),
+                        params={"type": 1, "oid": aid, "sort": 2, "ps": 5},
+                    )
+                    if r_rep.status == 200 and not r_rep.truncated:
+                        r_body = json.loads(r_rep.body.decode("utf-8", "replace"))
+                        if r_body.get("code") == 0 and isinstance(r_body.get("data"), dict):
+                            rdata = r_body["data"]
+                            top = (rdata.get("upper") or {}).get("top")
+                            if isinstance(top, dict):
+                                msg = str((top.get("content") or {}).get("message") or "").strip()
+                                if msg:
+                                    pinned = guard(msg, single_line=True, limit=220)
+                            for rp in (rdata.get("replies") or [])[:5]:
+                                if not isinstance(rp, dict):
+                                    continue
+                                msg = str((rp.get("content") or {}).get("message") or "").strip()
+                                if not msg:
+                                    continue
+                                likes = int(rp.get("like") or 0)
+                                hot_comments.append(
+                                    f"[{likes}赞] {guard(msg, single_line=True, limit=160)}"
+                                )
+                except (WebError, TimeoutError, ValueError, TypeError):
+                    pass
+            if not hot_comments and isinstance(raw_reply, dict):
+                for rp in (raw_reply.get("replies") or [])[:5]:
+                    if not isinstance(rp, dict):
+                        continue
+                    msg = str((rp.get("content") or {}).get("message") or "").strip()
+                    if not msg:
+                        continue
+                    likes = int(rp.get("like") or 0)
+                    hot_comments.append(f"[{likes}赞] {guard(msg, single_line=True, limit=160)}")
             return {
                 "bvid": str(d.get("bvid") or value),
                 "title": str(d.get("title") or "")[:200],
-                "desc": str(d.get("desc") or "")[:800],
+                "desc": str(d.get("desc") or "").strip()[:800],
                 "owner": str((d.get("owner") or {}).get("name") or "")[:60],
                 "pubdate": _clock(d.get("pubdate")),
                 "duration_s": int(d.get("duration") or 0),
+                "pic": pic,
+                "tags": tags,
+                "pages": pages,
+                "stat": {
+                    k: int(stat.get(k) or 0)
+                    for k in ("view", "like", "reply")
+                    if stat.get(k) is not None
+                },
+                "pinned": pinned,
+                "hot_comments": hot_comments,
             }
 
         info = await self._call("bilibili_video_info", value, {"video": value}, work, billed=False)
@@ -913,19 +999,52 @@ class WebTool:
             page = f"https://www.bilibili.com/video/{info['bvid']}"
             n = self._source("bilibili", info["title"], page, "哔哩哔哩", info["pubdate"])
             minutes, seconds = divmod(info["duration_s"], 60)
-            self._evidence(
-                "bilibili",
-                [n],
+            lines = [
                 f"B 站视频《{info['title']}》，"
                 f"UP 主 {guard(info['owner'], single_line=True)}，"
-                f"发布于 {info['pubdate'] or '未知'}，时长 {minutes}:{seconds:02d}。\n"
-                f"简介：{info['desc'] or '（无）'}",
-                self._entries[("bilibili_video_info", value)],
-            )
+                f"发布于 {info['pubdate'] or '未知'}，时长 {minutes}:{seconds:02d}。"
+            ]
+            if info.get("stat"):
+                st = info["stat"]
+                stat_parts = [
+                    f"{label} {st[k]}"
+                    for k, label in (("view", "播放"), ("like", "点赞"), ("reply", "评论"))
+                    if k in st
+                ]
+                if stat_parts:
+                    lines.append("数据：" + "、".join(stat_parts))
+            if info.get("tags"):
+                lines.append("标签：" + "、".join(guard(t, single_line=True) for t in info["tags"]))
+            if info.get("pages"):
+                lines.append(
+                    "分P标题：" + "；".join(guard(p, single_line=True) for p in info["pages"])
+                )
+            desc = info["desc"] if info["desc"] and info["desc"] != "-" else "（UP主未填写简介）"
+            lines.append(f"简介：{desc}")
+            if info.get("pic") and self.on_cover_image is not None:
+                tag = self.on_cover_image(info["pic"], f"B站视频《{info['title']}》封面")
+                if tag:
+                    lines.append(
+                        f"封面图已登记为 [{tag}]，如需查看封面画面或封面文字可调用 read_images。"
+                    )
+            if info.get("pinned") or info.get("hot_comments"):
+                lines.append("评论区线索（网友发言与置顶，非视频画面本身）：")
+                if info.get("pinned"):
+                    lines.append(f"- UP主置顶：{info['pinned']}")
+                for hc in info.get("hot_comments") or ():
+                    lines.append(f"- {hc}")
+            self._evidence("bilibili", [n], "\n".join(lines), self._entries[("bilibili_video_info", value)])
         return info
 
     async def read_link(self, url: str) -> dict | None:
-        """Bilibili videos via the video API, other links via page fetch."""
+        """Bilibili videos via the video API; non-video Bilibili or other links via page fetch."""
         if is_bilibili(url):
-            return await self.bilibili_video(url)
+            target = url
+            if is_short_link(url):
+                target = await self.expand_short_link(url) or ""
+                if not target:
+                    return None
+            if bilibili_video_ref(target) is not None:
+                return await self.bilibili_video(target)
+            return await self.fetch(target)
         return await self.fetch(url)

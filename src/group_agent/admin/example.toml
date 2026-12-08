@@ -207,6 +207,7 @@ supplement_breaker_seconds = 1800
 answer = "gemini"
 decision = "gemini"
 fallback = "deepseek"
+# memory = "gemini"                       # optional role for background memory extraction
 
 [agent]
 answer_tool_loop = true
@@ -234,6 +235,7 @@ global_queue = 32
 user_queue = 4
 web_searches = 3
 web_reads = 5
+image_reads = 8
 tool_timeout_seconds = 25
 finish_reserve_seconds = 30
 degrade_ratio = 0.9
@@ -272,3 +274,14 @@ enabled = false
 retention_days = 180
 searches = 3
 reads = 5
+
+# Group background profiles, member impressions and long-term memories (memory.py).
+# Off by default: extracts periodically in the background when enough new messages arrive.
+[memory]
+enabled = false
+db_path = "data/memory/memory.sqlite3"
+interval_minutes = 240
+min_messages = 50
+daily_cost_cny = 1.0
+max_facts_per_group = 60
+searches = 3

@@ -41,6 +41,7 @@ from .knowledge_search import KnowledgeSnapshot
 from .live_agent import LiveAgent, LiveConfig
 from .live_send import LiveSender
 from .media import ImageSourcePolicy, MediaCollector
+from .memory import MemoryExtractor, MemoryStore
 from .orchestrator import TEACHING_PENDING_TEXT, Orchestrator
 from .owner_control import OwnerControl, PauseState
 from .reaction import ProcessingReaction
@@ -85,6 +86,17 @@ def dry_model_builder(spec, creds) -> Any:
                     prompt += "".join(c for c in content if isinstance(c, str))
         mode = getattr(info.model_request_parameters, "output_mode", "text")
         if info.output_tools and mode == "tool":
+            if info.output_tools[0].name == "submit_memory":
+                mem_out = {
+                    "group_summary": "（离线模拟群画像）",
+                    "group_topics": "日常交流",
+                    "group_style_notes": "",
+                    "members": [],
+                    "new_facts": [],
+                }
+                return ModelResponse(
+                    parts=[ToolCallPart(info.output_tools[0].name, mem_out)], usage=RequestUsage()
+                )
             decision = _dry_decision(prompt)
             return ModelResponse(
                 parts=[ToolCallPart(info.output_tools[0].name, decision)], usage=RequestUsage()
@@ -115,6 +127,7 @@ def build_live_config(
     knowledge_path: Path | None,
     log: Callable[[str], None] = lambda _: None,
     knowledge: Any = None,
+    memory: Any = None,
     previous: LiveConfig | None = None,
     reuse_web: bool = False,
 ) -> LiveConfig:
@@ -163,6 +176,7 @@ def build_live_config(
     from .persona import prompt_options
 
     extra = {"model_builder": builder} if builder is not None else {}
+    resolved_memory = memory if memory is not None else (previous.memory if previous is not None else None)
     return LiveConfig(
         config_revision=settings.revision,
         prompt_text=prompt_options(settings),
@@ -184,6 +198,8 @@ def build_live_config(
         else KnowledgeSnapshot(knowledge_path)
         if knowledge_path
         else None,
+        memory=resolved_memory,
+        memory_searches=settings.memory.searches,
         web_client=web_client,
         web_http=web_http,
         web_price_cny=settings.web.price_per_call,
@@ -470,6 +486,8 @@ async def _run_serve(
         log(f"knowledge base: {counts['entries']} entries, {counts['revisions']} revisions")
         if not counts["entries"]:
             log("knowledge base is empty: run scripts/migrate_knowledge.py first")
+    memory_store = MemoryStore(settings.memory.db_path)
+    stack.callback(memory_store.close)
     config = build_live_config(
         settings,
         ledger=usage,
@@ -479,6 +497,7 @@ async def _run_serve(
         group_info=lambda group_id, user_id: GroupInfoTool(groups, group_id, user_id),
         knowledge_path=None,
         knowledge=knowledge,
+        memory=memory_store,
         log=log,
     )
     orchestrator = Orchestrator(
@@ -538,6 +557,16 @@ async def _run_serve(
         log,
         offline,
     )
+    memory_extractor = MemoryExtractor(
+        store=store,
+        memory=memory_store,
+        settings_getter=lambda: session.settings,
+        ledger=usage,
+        dry_models=dry_models,
+    )
+    stack.push_async_callback(memory_extractor.aclose)
+    session.memory = memory_store
+    session.memory_extractor = memory_extractor
     session.use_profiles(await session.prepare_profiles(settings, initial=True))
     on_session(session)
     cleanup_reports: list[dict] = []
@@ -581,6 +610,8 @@ async def _run_serve(
         )
     if holder["sync"] is not None:
         tasks.append(asyncio.create_task(holder["sync"].run(stop)))
+    if not offline:
+        tasks.append(asyncio.create_task(memory_extractor.run(stop)))
     if cleanup:
         tasks.append(
             asyncio.create_task(

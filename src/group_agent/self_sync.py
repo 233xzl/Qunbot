@@ -40,6 +40,7 @@ import time
 from typing import Any
 
 from .contracts import Message, parse_group_message
+from .materials import extract_sender_name
 from .replay.vclock import real_time
 from .store import Store
 
@@ -209,7 +210,13 @@ class SelfSync:
             t = event.get("time")
             platform_time = t if isinstance(t, int) and not isinstance(t, bool) else timestamp
             try:
-                seq, fresh = self.store.ingest(message, platform_time, now, source="self_sync")
+                seq, fresh = self.store.ingest(
+                    message,
+                    platform_time,
+                    now,
+                    source="self_sync",
+                    sender_name=extract_sender_name(event),
+                )
                 self.seen.add(key)
                 if not fresh:
                     self.counts["duplicate"] += 1

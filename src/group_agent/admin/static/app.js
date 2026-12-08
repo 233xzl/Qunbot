@@ -21,7 +21,8 @@ const pages = [
   ["", "search", "⌕", "搜索与工具"],
   ["", "policy", "⚑", "群聊与运行策略"],
   ["", "budget", "◉", "预算策略"],
-  ["管理", "storage", "▤", "存储与知识"],
+  ["管理", "memory", "◈", "群画像与记忆"],
+  ["", "storage", "▤", "存储与知识"],
   ["", "system", "⚙", "系统设置"],
 ];
 const descriptions = {
@@ -33,6 +34,7 @@ const descriptions = {
   search: "设置搜索和网页读取，以及每次请求的工具预算。",
   policy: "设置群聊访问范围、并发与回复策略。",
   budget: "调整每日消费上限、降级阈值与计费参数。",
+  memory: "查看、手工修正与锁定各群背景画像、群友印象及长期记忆，或立即触发增量提炼。",
   storage: "查看数据库占用，预览保留策略和创建数据库快照。",
   system: "管理连接凭据、配置版本与实例设置。",
 };
@@ -53,6 +55,7 @@ const stateNames = {
 let cfg = null,
   status = {},
   page = "overview",
+  memoryGroup = "",
   dirty = false,
   offset = 0,
   polling = false,
@@ -525,6 +528,165 @@ async function render() {
     bindRequests();
     return;
   }
+  if (page === "memory") {
+    const groups = await api("memory/groups");
+    if (version !== renderVersion) return;
+    if (!groups.length) {
+      content.innerHTML = empty("暂无群聊记录；机器人收信或发起模拟请求后可在此管理群画像与记忆。");
+      return;
+    }
+    if (!memoryGroup || !groups.some((g) => g.group_id === memoryGroup))
+      memoryGroup = groups[0].group_id;
+    const detail = await api("memory/" + encodeURIComponent(memoryGroup));
+    if (version !== renderVersion) return;
+    const prof = detail.profile || {};
+    const ext = detail.extraction || {};
+    const cats = { event: "重要事件", meme: "群梗/黑话", preference: "习惯偏好", rule: "群规约定", other: "其他" };
+    content.innerHTML =
+      panel(
+        "选择群聊与提炼状态",
+        `<div class="toolbar"><select id="mem-group">${groups.map((g) => `<option value="${esc(g.group_id)}" ${g.group_id === memoryGroup ? "selected" : ""}>${esc(g.name)} (${esc(g.group_id)})</option>`).join("")}</select><span class="badge ${detail.enabled ? "green" : ""}">${detail.enabled ? "已启用记忆" : "未启用自动提炼"}</span><span class="muted">上次提炼：${esc(time(ext.last_run_at))} · 游标 #${esc(ext.last_seq || 0)} · 状态：${esc(ext.last_status || "未运行")}</span><button id="mem-extract" class="secondary" ${detail.engine_running ? "" : "disabled"}>立即提炼一次</button></div>${detail.engine_running ? "" : '<p class="muted">提示：引擎未运行时仍可查看和手工修改记忆；启动引擎后可触发自动/立即提炼。</p>'}`,
+      ) +
+      panel(
+        "群背景画像",
+        `<form id="mem-profile-form"><label class="field">群背景概述<textarea id="mem-p-summary" rows="3">${esc(prof.summary || "")}</textarea></label><div class="grid2"><label class="field">常聊话题<input id="mem-p-topics" value="${esc(prof.topics || "")}"></label><label class="field">群风与黑话<input id="mem-p-style" value="${esc(prof.style_notes || "")}"></label></div><label class="field">管理台补充说明（自动提炼不会覆盖）<textarea id="mem-p-manual" rows="2">${esc(prof.manual_notes || "")}</textarea></label><div class="toolbar"><label><input type="checkbox" id="mem-p-locked" ${prof.locked ? "checked" : ""}> 锁定群画像（禁止自动提炼覆盖）</label><button type="submit" class="primary">保存群画像</button></div></form>`,
+      ) +
+      panel(
+        "长期记忆条目",
+        detail.facts.length
+          ? `<div class="table-wrap"><table><thead><tr><th>分类</th><th>关联成员</th><th>记忆内容</th><th>来源/状态</th><th>操作</th></tr></thead><tbody>${detail.facts.map((f) => `<tr><td>${esc(cats[f.category] || f.category)}</td><td>${esc(f.subject_name || "全群")}</td><td>${esc(f.content)}</td><td>${esc(f.source === "manual" ? "人工" : "自动")} · ${f.locked ? "已锁定" : "可更新"}</td><td><button class="secondary mem-edit-fact" data-fid="${f.fact_id}">编辑</button> <button class="delete mem-del-fact" data-fid="${f.fact_id}">删除</button></td></tr>`).join("")}</tbody></table></div>`
+          : empty("暂无长期记忆条目。"),
+        `<button id="mem-add-fact" class="secondary">＋ 新增记忆</button>`,
+      ) +
+      panel(
+        "群成员画像",
+        detail.members.length
+          ? `<div class="table-wrap"><table><thead><tr><th>成员称呼</th><th>特征标签</th><th>画像摘要</th><th>人工补充</th><th>状态</th><th>操作</th></tr></thead><tbody>${detail.members.map((m) => `<tr><td>${esc(m.display_name || "未命名")}</td><td>${esc(m.tags || "—")}</td><td>${esc(m.summary || "—")}</td><td>${esc(m.manual_notes || "—")}</td><td>${m.locked ? "已锁定" : "可更新"}</td><td><button class="secondary mem-edit-member" data-uid="${esc(m.user_id)}">编辑</button> <button class="delete mem-del-member" data-uid="${esc(m.user_id)}">清除</button></td></tr>`).join("")}</tbody></table></div>`
+          : empty("暂无群成员画像。"),
+        `<button id="mem-add-member" class="secondary">＋ 新增/修正成员</button>`,
+      );
+    $("#mem-group").onchange = (e) => {
+      memoryGroup = e.target.value;
+      rerender();
+    };
+    $("#mem-extract").onclick = async () => {
+      try {
+        $("#mem-extract").disabled = true;
+        const r = await api("memory/" + encodeURIComponent(memoryGroup) + "/extract", {});
+        toast(r.ok ? `提炼完成：${r.status}（处理 ${r.processed || 0} 条）` : `未执行：${r.status || r.error}`);
+        rerender();
+      } catch (e) {
+        toast(e.message);
+        rerender();
+      }
+    };
+    $("#mem-profile-form").onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        await api("memory/" + encodeURIComponent(memoryGroup) + "/profile", {
+          summary: $("#mem-p-summary").value,
+          topics: $("#mem-p-topics").value,
+          style_notes: $("#mem-p-style").value,
+          manual_notes: $("#mem-p-manual").value,
+          locked: $("#mem-p-locked").checked,
+        });
+        toast("群背景画像已保存");
+        rerender();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+    function openFactModal(existing) {
+      const f = existing || { category: "event", subject_user_id: "", subject_name: "", content: "", locked: 1 };
+      const memberOpts = ['<option value="">全群 / 不指定成员</option>'].concat(
+        (detail.known_members || []).map(
+          (km) => `<option value="${esc(km.user_id)}" data-name="${esc(km.name)}" ${f.subject_user_id === km.user_id ? "selected" : ""}>${esc(km.name)}</option>`,
+        ),
+      ).join("");
+      modal(
+        existing ? "编辑记忆条目" : "新增记忆条目",
+        `<label class="field">分类<select id="f-cat">${Object.entries(cats).map(([k, v]) => `<option value="${k}" ${f.category === k ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></label><label class="field">关联成员<select id="f-subj">${memberOpts}</select></label><label class="field">记忆内容<textarea id="f-content" rows="3">${esc(f.content || "")}</textarea></label><label><input type="checkbox" id="f-locked" ${f.locked ? "checked" : ""}> 锁定该记忆（自动提炼不覆盖/不淘汰）</label>`,
+        async () => {
+          const sel = $("#f-subj");
+          const opt = sel.selectedOptions[0];
+          await api("memory/" + encodeURIComponent(memoryGroup) + "/facts", {
+            fact_id: existing ? existing.fact_id : null,
+            category: $("#f-cat").value,
+            subject_user_id: sel.value || null,
+            subject_name: sel.value ? (opt?.dataset.name || f.subject_name || "") : "",
+            content: $("#f-content").value,
+            locked: $("#f-locked").checked,
+          });
+          toast("记忆已保存");
+          rerender();
+        },
+      );
+    }
+    $("#mem-add-fact").onclick = () => openFactModal(null);
+    document.querySelectorAll(".mem-edit-fact").forEach((btn) => {
+      btn.onclick = () => openFactModal(detail.facts.find((x) => String(x.fact_id) === btn.dataset.fid));
+    });
+    document.querySelectorAll(".mem-del-fact").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api("memory/" + encodeURIComponent(memoryGroup) + "/facts/delete", { fact_id: Number(btn.dataset.fid) });
+          toast("记忆已删除");
+          rerender();
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+    });
+    function openMemberModal(existing) {
+      const m = existing || { user_id: "", display_name: "", tags: "", summary: "", manual_notes: "", locked: 0 };
+      const knownOpts = ['<option value="">手动填写或从下列已记录成员选择</option>'].concat(
+        (detail.known_members || []).map(
+          (km) => `<option value="${esc(km.user_id)}" data-name="${esc(km.name)}" ${m.user_id === km.user_id ? "selected" : ""}>${esc(km.name)} (${esc(km.user_id)})</option>`,
+        ),
+      ).join("");
+      modal(
+        existing ? "编辑成员画像" : "新增/修正成员画像",
+        `${existing ? `<p class="muted">成员：${esc(m.display_name || m.user_id)}</p><input type="hidden" id="m-uid" value="${esc(m.user_id)}">` : `<label class="field">快速选择已知成员<select id="m-pick">${knownOpts}</select></label><label class="field">成员账号 ID<input id="m-uid" value="${esc(m.user_id)}"></label>`}<label class="field">显示称呼<input id="m-name" value="${esc(m.display_name || "")}"></label><label class="field">特征标签<input id="m-tags" value="${esc(m.tags || "")}"></label><label class="field">画像摘要<textarea id="m-summary" rows="2">${esc(m.summary || "")}</textarea></label><label class="field">管理台补充说明<textarea id="m-manual" rows="2">${esc(m.manual_notes || "")}</textarea></label><label><input type="checkbox" id="m-locked" ${m.locked ? "checked" : ""}> 锁定成员画像</label>`,
+        async () => {
+          await api("memory/" + encodeURIComponent(memoryGroup) + "/members", {
+            user_id: $("#m-uid").value,
+            display_name: $("#m-name").value,
+            tags: $("#m-tags").value,
+            summary: $("#m-summary").value,
+            manual_notes: $("#m-manual").value,
+            locked: $("#m-locked").checked,
+          });
+          toast("成员画像已保存");
+          rerender();
+        },
+      );
+      if ($("#m-pick")) {
+        $("#m-pick").onchange = (e) => {
+          const opt = e.target.selectedOptions[0];
+          if (e.target.value) {
+            $("#m-uid").value = e.target.value;
+            if (!$("#m-name").value) $("#m-name").value = opt?.dataset.name || "";
+          }
+        };
+      }
+    }
+    $("#mem-add-member").onclick = () => openMemberModal(null);
+    document.querySelectorAll(".mem-edit-member").forEach((btn) => {
+      btn.onclick = () => openMemberModal(detail.members.find((x) => x.user_id === btn.dataset.uid));
+    });
+    document.querySelectorAll(".mem-del-member").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api("memory/" + encodeURIComponent(memoryGroup) + "/members/delete", { user_id: btn.dataset.uid });
+          toast("成员画像已清除");
+          rerender();
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+    });
+    return;
+  }
   if (page === "storage") {
     const rows = await api("storage");
     content.innerHTML =
@@ -533,6 +695,7 @@ async function render() {
           {
             messages: "消息与请求",
             knowledge: "长期知识",
+            memory: "群画像与记忆",
             billing: "账号账本",
           }[x.name],
           (x.bytes / 1048576).toFixed(2),
@@ -565,7 +728,7 @@ async function render() {
         const r = await api("storage/backup", {});
         modal(
           "数据库快照已保存",
-          `<p>${esc(r.path)}</p><p class="muted">包含消息、知识与账本数据库；媒体及配置仍在实例目录中。</p>`,
+          `<p>${esc(r.path)}</p><p class="muted">包含消息、知识、群记忆与账本数据库；媒体及配置仍在实例目录中。</p>`,
         );
       } catch (e) {
         toast(e.message);
@@ -697,21 +860,23 @@ function profileEditor() {
     const scoped = (section, key) =>
       `data-profile="${esc(gid)}" data-section="${section}" data-key="${key}"`;
     const fields = [];
-    for (const key of ["answer", "decision", "fallback"]) {
+    for (const key of ["answer", "decision", "fallback", "memory"]) {
       const value = profile.model_roles?.[key];
       const inherited =
         roles[key] ||
         (key === "fallback"
           ? "deepseek"
-          : key === "decision"
-            ? roles.answer || "gemini"
-            : "gemini");
+          : key === "memory"
+            ? roles.decision || roles.answer || "gemini"
+            : key === "decision"
+              ? roles.answer || "gemini"
+              : "gemini");
       fields.push(
         `<label class="field">${esc(settingsText.label(["model_roles", key]))}<select ${scoped("model_roles", key)}><option value="">继承全局 · ${esc(inherited)}</option>${aliases.map((id) => `<option ${value === id ? "selected" : ""} value="${esc(id)}">本群 · ${esc(id)}</option>`).join("")}</select></label>`,
       );
     }
     fields.push(`<p class="muted">${esc(settingsText.t("group.tool_budget_help"))}</p>`);
-    for (const key of ["web_searches", "web_reads"]) {
+    for (const key of ["web_searches", "web_reads", "image_reads"]) {
       const inherited = cfg.data.runtime?.[key] ?? cfg.schema.runtime[key].default;
       const hint = settingsText.t("group.inherit_count").replace("{count}", inherited);
       fields.push(
@@ -762,6 +927,22 @@ function profileEditor() {
         `<label class="field">${esc(settingsText.label(["archive", "retention_days"]))}<input type="number" min="1" max="3650" step="1" ${scoped("archive", "retention_days")} value="${esc(profile.archive?.retention_days ?? "")}" placeholder="${esc(settingsText.t("group.inherit_value").replace("{value}", days))}"></label>`,
       );
     }
+    {
+      const inherited = cfg.data.memory?.enabled ?? cfg.schema.memory.enabled.default;
+      const value = profile.memory?.enabled;
+      const opt = (v, text) =>
+        `<option value="${v}" ${String(value ?? "") === v ? "selected" : ""}>${esc(text)}</option>`;
+      fields.push(
+        `<label class="field">${esc(settingsText.label(["memory", "enabled"]))}<select data-bool="1" ${scoped("memory", "enabled")}>${opt("", `继承全局 · ${inherited ? settingsText.t("common.on") : settingsText.t("common.off")}`)}${opt("true", settingsText.t("common.on"))}${opt("false", settingsText.t("common.off"))}</select></label>`,
+      );
+      for (const key of ["interval_minutes", "min_messages"]) {
+        const base = cfg.data.memory?.[key] ?? cfg.schema.memory[key].default;
+        const hint = settingsText.t("group.inherit_value").replace("{value}", base);
+        fields.push(
+          `<label class="field">${esc(settingsText.label(["memory", key]))}<input type="number" min="5" step="1" ${scoped("memory", key)} value="${esc(profile.memory?.[key] ?? "")}" placeholder="${esc(hint)}"></label>`,
+        );
+      }
+    }
     for (const key of Object.keys(cfg.schema.prompts)) {
       const value = profile.prompts?.[key] || "";
       const inherited = cfg.prompts[key] || cfg.prompt_defaults[key] || "";
@@ -805,7 +986,7 @@ function bindProfiles() {
     (el) =>
       (el.onchange = () => {
         const { profile: gid, section, key } = el.dataset;
-        if (["runtime", "session", "archive"].includes(section) && !el.reportValidity()) {
+        if (["runtime", "session", "archive", "memory"].includes(section) && !el.reportValidity()) {
           el.value = cfg.data.group_profiles?.[gid]?.[section]?.[key] ?? "";
           return;
         }
@@ -816,7 +997,7 @@ function bindProfiles() {
         else if (el.dataset.bool) target[key] = el.value === "true";
         else if (el.type === "number") target[key] = Number(el.value);
         else target[key] = el.value;
-        if (["runtime", "session", "archive"].includes(section) && !Object.keys(target).length)
+        if (["runtime", "session", "archive", "memory"].includes(section) && !Object.keys(target).length)
           delete profile[section];
         changed();
         if (key === "enabled") renderEditor();
@@ -848,6 +1029,7 @@ function renderEditor() {
       section("runtime", "工具预算", [
         "web_searches",
         "web_reads",
+        "image_reads",
         "tool_timeout_seconds",
         "finish_reserve_seconds",
       ]);
@@ -861,6 +1043,7 @@ function renderEditor() {
       section("runtime", "运行策略") +
       section("session", "群会话") +
       section("archive", "群聊归档") +
+      section("memory", "长期记忆与群画像") +
       section("agent", "回答策略", [
         "decision_mode",
         "answer_thinking",

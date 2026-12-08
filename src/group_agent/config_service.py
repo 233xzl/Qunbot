@@ -24,7 +24,9 @@ from .config import (
     Retention,
     SessionSpec,
     ArchiveSpec,
+    MemorySpec,
     ARCHIVE_GROUP_KEYS,
+    MEMORY_GROUP_KEYS,
     Settings,
     WebSpec,
     MODELS_SCALARS,
@@ -32,6 +34,7 @@ from .config import (
     _whole,
     parse_session,
     parse_archive,
+    parse_memory,
     parse_settings,
 )
 from .policy import RuntimeLimits
@@ -84,16 +87,18 @@ GROUPS = {
     "web": set(WebSpec.__dataclass_fields__),
     "session": set(SessionSpec.__dataclass_fields__),
     "archive": set(ArchiveSpec.__dataclass_fields__),
+    "memory": set(MemorySpec.__dataclass_fields__),
     "runtime": set(RuntimeLimits.__dataclass_fields__)
     - {"deadline_seconds", "context_messages", "moderation_threshold", "retention_days"},
-    "model_roles": {"answer", "decision", "fallback"},
+    "model_roles": {"answer", "decision", "fallback", "memory"},
     "prompts": {"persona", "evidence", "reply_contract", "decision", "tool_decision", "search"},
 }
 # Fields that no longer have any effect. Published revisions that contain them still load
 # with their original digest; drafts made from them drop the fields.
 RETIRED_KEYS = {"serve": {"owner_command_send"}}  # the owner's `#新版` command (0.5.0)
 LATE_RUNTIME_DEFAULTS = {
-    key: getattr(RuntimeLimits(), key) for key in ("group_admit_window_minutes", "group_admit_max")
+    key: getattr(RuntimeLimits(), key)
+    for key in ("group_admit_window_minutes", "group_admit_max", "image_reads")
 }
 CONNECTION_KEYS = {
     "protocol",
@@ -114,7 +119,7 @@ PATH_DEFAULTS = {
     "knowledge.db_path": "data/knowledge/knowledge.sqlite3",
     "billing.db_path": "data/billing/account.sqlite3",
 }
-PATH_FIELDS = {*PATH_DEFAULTS, "collection.media_dir", "serve.snowluma_db"}
+PATH_FIELDS = {*PATH_DEFAULTS, "collection.media_dir", "serve.snowluma_db", "memory.db_path"}
 
 
 def flatten(data, prefix=""):
@@ -179,7 +184,16 @@ def validate_keys(data):
         path = f"group_profiles.{gid}"
         _keys(
             profile,
-            {"enabled", "prompts", "model_roles", "daily_cost_cny", "runtime", "session", "archive"},
+            {
+                "enabled",
+                "prompts",
+                "model_roles",
+                "daily_cost_cny",
+                "runtime",
+                "session",
+                "archive",
+                "memory",
+            },
             path,
         )
         runtime = profile.get("runtime", {})
@@ -190,6 +204,7 @@ def validate_keys(data):
             raise ConfigError(f"{path}.runtime.group_admit_window_minutes: expected at least 1")
         parse_session(profile.get("session", {}), f"{path}.session", SessionSpec())
         parse_archive(profile.get("archive", {}), f"{path}.archive", ArchiveSpec(), ARCHIVE_GROUP_KEYS)
+        parse_memory(profile.get("memory", {}), f"{path}.memory", MemorySpec(), MEMORY_GROUP_KEYS)
         if type(profile.get("enabled", False)) is not bool:
             raise ConfigError(f"{path}.enabled: expected a boolean")
         cap = profile.get("daily_cost_cny", 1)
@@ -287,6 +302,7 @@ class ConfigBundle:
     revision: str
     path: Path
     retired_models: tuple[str, ...] = ()
+    legacy_digests: frozenset[str] = frozenset()
 
 
 def load_bundle(path: Path, overrides=None) -> ConfigBundle:
@@ -302,7 +318,7 @@ def load_bundle(path: Path, overrides=None) -> ConfigBundle:
         raise ConfigError("settings: cannot read valid TOML") from None
     bundle = build_bundle(data, path)
     if service:
-        if bundle.revision != published["digest"]:
+        if bundle.revision != published["digest"] and published["digest"] not in bundle.legacy_digests:
             raise ConfigError("revision: active files changed outside configuration service")
     if overrides:
         bundle = build_bundle(data, path, overrides)
@@ -391,7 +407,8 @@ def build_bundle(data: dict, path: Path, overrides=None) -> ConfigBundle:
             settings = replace(settings, self_sync=False)
     if version == 1 and settings.limits.finish_reserve_seconds >= settings.deadline_seconds:
         raise ConfigError("runtime.finish_reserve_seconds: must be less than deadline_seconds")
-    from .persona import prompt_options
+    from .persona import CORRECTIONS, FRAMEWORK_RULES, LEGACY_PERSONA, REPLY_CONTRACT, prompt_options
+    from .live_agent import DECISION_INSTRUCTIONS, TOOL_DECISION_INSTRUCTIONS
     from .gemini_search import SEARCH_PROMPT
 
     effective_data = plain(settings)
@@ -402,6 +419,10 @@ def build_bundle(data: dict, path: Path, overrides=None) -> ConfigBundle:
         effective_data.pop("session")
     if effective_data["archive"] == plain(ArchiveSpec()):
         effective_data.pop("archive")
+    mem_defaults = {k: v for k, v in plain(MemorySpec()).items() if k != "db_path"}
+    mem_actual = {k: v for k, v in effective_data["memory"].items() if k != "db_path"}
+    if "memory.db_path" not in supplied and mem_actual == mem_defaults:
+        effective_data.pop("memory")
     for key, default in LATE_RUNTIME_DEFAULTS.items():
         if effective_data["runtime"].get(key) == default:
             effective_data["runtime"].pop(key)
@@ -413,6 +434,42 @@ def build_bundle(data: dict, path: Path, overrides=None) -> ConfigBundle:
                 "data": data,
                 "effective": effective_data,
                 "prompts": dict(prompt_options(settings)),
+                "search_prompt": texts.get("search", SEARCH_PROMPT),
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    v040_prompts = dict(settings.prompts)
+    v040_fw = FRAMEWORK_RULES.replace("、<memory>", "")
+    v040_corr = CORRECTIONS.replace(
+        "未直接附上的图片（如合并转发多图、上下文图、卡片封面）需要看画面或图中文字时调用 read_images，字小或长截图可开 high_detail。需要本群过往背景、群友印象或长期记忆时可调用 search_group_memory。",
+        "",
+    )
+    v040_dec = DECISION_INSTRUCTIONS.replace("、<memory>", "")
+    v040_prompts["answer"] = "\n\n".join(
+        (
+            v040_prompts.get("persona", LEGACY_PERSONA),
+            v040_fw,
+            v040_prompts.get("evidence", v040_corr),
+        )
+    )
+    v040_prompts.setdefault(
+        "reply_contract",
+        REPLY_CONTRACT
+        if "persona" not in v040_prompts
+        else "只回答本次 <request>，上文仅用于理解指代，不点评无关群友；按人设规定的口吻和格式回答。",
+    )
+    v040_prompts.setdefault("decision", v040_dec)
+    v040_prompts.setdefault(
+        "tool_decision",
+        v040_prompts["decision"] + TOOL_DECISION_INSTRUCTIONS[len(DECISION_INSTRUCTIONS) :],
+    )
+    v040_digest = hashlib.sha256(
+        json.dumps(
+            {
+                "data": data,
+                "effective": effective_data,
+                "prompts": v040_prompts,
                 "search_prompt": texts.get("search", SEARCH_PROMPT),
             },
             sort_keys=True,
@@ -445,7 +502,9 @@ def build_bundle(data: dict, path: Path, overrides=None) -> ConfigBundle:
             credential_refs=data.get("credentials", {}),
         )
     settings = replace(settings, revision=digest, sources=sources)
-    return ConfigBundle(freeze(data), settings, digest, path, tuple(sorted(retired)))
+    return ConfigBundle(
+        freeze(data), settings, digest, path, tuple(sorted(retired)), frozenset({v040_digest})
+    )
 
 
 def effective(bundle):
@@ -497,6 +556,8 @@ def field_application(group, key):
         return "next_cleanup"
     if group == "archive":
         return "immediate"
+    if group == "memory":
+        return "maintenance" if key == "db_path" else "immediate"
     if group == "collection" and key == "disabled_groups":
         return "immediate"
     if group == "serve" and key == "fallback_reply":
@@ -521,6 +582,7 @@ def schema():
         "web": plain(defaults.web),
         "session": plain(defaults.session),
         "archive": plain(defaults.archive),
+        "memory": {**plain(defaults.memory), "db_path": "data/memory/memory.sqlite3"},
         "agent": {k: getattr(defaults, k) for k in GROUPS["agent"]},
         "serve": {k: getattr(defaults, {"db_path": "serve_db"}.get(k, k)) for k in GROUPS["serve"]},
         "shadow": {"db_path": defaults.shadow_db},
@@ -534,6 +596,7 @@ def schema():
         "web": WebSpec,
         "session": SessionSpec,
         "archive": ArchiveSpec,
+        "memory": MemorySpec,
     }
     result = {}
     for group, keys in GROUPS.items():
@@ -587,6 +650,7 @@ def materialize(bundle):
         "serve.db_path": settings.serve_db,
         "shadow.db_path": settings.shadow_db,
         "knowledge.db_path": settings.knowledge_db,
+        "memory.db_path": settings.memory.db_path,
         "billing.db_path": settings.billing.db_path,
         "serve.snowluma_db": settings.snowluma_db,
         "collection.media_dir": settings.collection.media_dir,
@@ -703,8 +767,13 @@ class ConfigService:
             current = self.status()
             if current["revision"] != expected:
                 raise ConfigError("revision: changed; reload before publishing")
-            if expected and load_bundle(self.active_path()).revision != current["digest"]:
-                raise ConfigError("revision: active files changed outside configuration service")
+            if expected:
+                active_bundle = load_bundle(self.active_path())
+                if (
+                    current["digest"] != active_bundle.revision
+                    and current["digest"] not in active_bundle.legacy_digests
+                ):
+                    raise ConfigError("revision: active files changed outside configuration service")
             revision = uuid.uuid4().hex
             target = self.version_path(revision)
             target.parent.mkdir(parents=True)

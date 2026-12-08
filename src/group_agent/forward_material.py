@@ -3,15 +3,20 @@
 import asyncio
 from collections import Counter
 
+from .cards import parse_card
 from .gateway import GatewayError
 from .media import MediaUnavailable
+
+MAX_CATALOG_IMAGES = 32
+EAGER_THRESHOLD = 2
 
 
 class ForwardMaterial:
     def __init__(self, fetch, image_reader, deadline, blocked_users, max_images=4):
         self.fetch, self.image_reader = fetch, image_reader
         self.deadline, self.blocked_users = deadline, blocked_users
-        self.images_left, self.chars_left = max_images, 12000
+        self.max_images = max_images
+        self.images_left, self.chars_left = MAX_CATALOG_IMAGES, 12000
         self.stats, self.gaps = Counter(), Counter()
         self.seen = set()
 
@@ -26,7 +31,33 @@ class ForwardMaterial:
                 await self.resource(part.get("data", {}).get("id"), result, 0)
             else:
                 result.append(part)
+        pending = [
+            (idx, part["_pending_forward_image"])
+            for idx, part in enumerate(result)
+            if isinstance(part, dict) and "_pending_forward_image" in part
+        ]
+        eager = len(pending) <= EAGER_THRESHOLD
+        for idx, data in pending:
+            if not self.image_reader:
+                result[idx] = {"type": "image", "data": {"media_ref": {"status": "omitted", "reason": "image_budget"}}}
+                self.gaps["image_budget"] += 1
+                continue
+            if eager:
+                ref = await self._read_eager(data)
+            else:
+                ref = {"status": "deferred", "forward_data": dict(data)}
+            result[idx] = {"type": "image", "data": {"media_ref": ref}}
         event["message"] = result
+
+    async def _read_eager(self, data):
+        try:
+            async with asyncio.timeout_at(self.deadline):
+                content = await self.image_reader(data)
+            return {"status": "available", "content": content}
+        except (MediaUnavailable, TimeoutError) as exc:
+            reason = getattr(exc, "reason", "timeout")
+            self.gaps[reason] += 1
+            return {"status": "unavailable", "reason": reason}
 
     async def resource(self, key, out, depth):
         if not isinstance(key, str) or not key:
@@ -76,7 +107,12 @@ class ForwardMaterial:
                 elif kind == "forward":
                     await self.resource(data.get("id"), out, depth + 1)
                 elif kind == "image":
-                    await self.image(data, out)
+                    self._queue_image(data, out)
+                elif kind in ("json", "xml"):
+                    if parse_card(part) is not None:
+                        out.append(part)
+                    else:
+                        out.append({"type": "forward_text", "data": {"text": "[卡片，无法解析]"}})
                 else:
                     out.append(
                         {
@@ -93,16 +129,10 @@ class ForwardMaterial:
             if len(parts) > 64:
                 out.append(self.gap("truncated"))
 
-    async def image(self, data, out):
-        ref = {"status": "omitted", "reason": "image_budget"}
-        if self.image_reader and self.images_left:
+    def _queue_image(self, data, out):
+        if self.images_left > 0:
             self.images_left -= 1
-            try:
-                async with asyncio.timeout_at(self.deadline):
-                    content = await self.image_reader(data)
-                ref = {"status": "available", "content": content}
-            except (MediaUnavailable, TimeoutError) as exc:
-                ref = {"status": "unavailable", "reason": getattr(exc, "reason", "timeout")}
-        if ref["status"] != "available":
-            self.gaps[ref["reason"]] += 1
-        out.append({"type": "image", "data": {"media_ref": ref}})
+            out.append({"_pending_forward_image": data})
+            return
+        self.gaps["image_budget"] += 1
+        out.append({"type": "image", "data": {"media_ref": {"status": "omitted", "reason": "image_budget"}}})
