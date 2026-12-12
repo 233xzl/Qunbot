@@ -308,8 +308,8 @@ async def test_cool_long_segment_continues_with_the_last_questions_and_answers(t
     assert len(calls[-1]) == 1  # rebuilt: no model history is resent
     text = prompt_text(calls[-1][0])
     assert "接续前面的对话" in text
-    assert "[#m1] 群友A" in text and "第一问" in text  # same number and label as before
-    assert "机器人（你）" in text and "回答1" in text
+    assert "[#m1] [群友：群友A]" in text and "第一问" in text  # same number and label as before
+    assert "[机器人：你]" in text and "回答1" in text
     assert "那第二个呢" in text
     detail = session_detail(h, "q2")
     assert detail["reason"] == "compacted_tokens" and detail["committed"] is True

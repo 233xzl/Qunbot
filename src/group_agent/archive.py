@@ -32,7 +32,14 @@ import tempfile
 from typing import Any, Callable
 
 from .cards import parse_card
-from .materials import clean_speaker_name, extract_sender_name, neutralize
+from .materials import (
+    clean_speaker_name,
+    extract_sender_name,
+    mention_tag,
+    neutralize,
+    replace_accounts,
+    speaker_tag,
+)
 
 TEXT_LIMIT = 500  # characters kept per archived message
 HIT_TEXT = 160  # characters shown per search hit
@@ -497,20 +504,20 @@ class HistoryTools:
         return ref
 
     def _text(self, raw: str, limit: int) -> str:
-        def at(match):
-            return "@" + self.label(match.group(1))
-
-        text = re.sub(r"@\{([^}]*)\}", lambda m: "@全体成员" if m.group(1) == "all" else at(m), raw)
-        for uid in sorted(self.labels, key=len, reverse=True):
-            if len(uid) >= 5:
-                text = text.replace(uid, self.labels[uid])
-        text = _NUMBER.sub("某号码", text)
-        return neutralize(text, single_line=True, limit=limit)
+        # Odd parts are archived @ IDs; only neutralize user text, not generated tags.
+        parts = re.split(r"@\{([^}]*)\}", raw)
+        for i in range(1, len(parts), 2):
+            uid = parts[i]
+            parts[i] = "@全体成员" if uid == "all" else mention_tag(self.label(uid), bot=uid == self.bot_id)
+        for i in range(0, len(parts), 2):
+            text = replace_accounts(neutralize(parts[i]), self.labels, self.bot_id)
+            parts[i] = _NUMBER.sub("某号码", text)
+        return " ".join("".join(parts).split())[:limit]
 
     def _line(self, row, limit: int, mark: str = "") -> str:
         when = datetime.fromtimestamp(row["time"], _tz()).strftime("%Y-%m-%d %H:%M")
         raw_name = row["sender_name"] if "sender_name" in row.keys() and row["sender_name"] else ""
-        who = self.label(row["user_id"], raw_name)
+        who = speaker_tag(self.label(row["user_id"], raw_name), bot=row["user_id"] == self.bot_id)
         bot = BOT_MARK if row["user_id"] == self.bot_id else ""
         reply = ""
         if row["reply_to"]:

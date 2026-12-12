@@ -39,7 +39,7 @@ MESSAGE_CONTINUATION = "\n  ｜"
 _LINE_BREAKS = re.compile(r"\r\n|[\r\x0b\x0c\x85\u2028\u2029]")
 _BRACKETS = str.maketrans({"<": "＜", ">": "＞", "﹤": "＜", "﹥": "＞"})
 # Markers written by the renderers; material gets a full-width look-alike instead.
-_MARKERS = re.compile(r"\[\s*(?=#|来源|图片|分享卡片|卡片|转发)")
+_MARKERS = re.compile(r"\[\s*(?=#|来源|图片|分享卡片|卡片|转发|群友\s*[:：]|机器人\s*[:：])")
 _SELF_LABEL = re.compile(r"机器人\s*[（(]\s*你\s*[）)]")
 _ACCOUNT_RE = re.compile(r"(?<!\d)\d{5,12}(?!\d)")
 
@@ -89,6 +89,28 @@ def clean_speaker_name(raw: Any, *, uid: str = "", limit: int = 24) -> str:
     if s.startswith("机器人") or s.casefold() in ("system", "系统", "提问人", "本次提问人"):
         return f"昵称·{s}"
     return s
+
+
+def speaker_tag(name: str, *, bot: bool = False) -> str:
+    """Wrap an already cleaned label only at display time, never in the identity map."""
+    return "[机器人：你]" if bot else f"[群友：{name}]"
+
+
+def mention_tag(name: str, *, bot: bool = False) -> str:
+    return "@你" if bot else "@" + speaker_tag(name)
+
+
+def replace_accounts(text: str, labels: dict[str, str], bot_id: str, *, query: bool = False) -> str:
+    """Replace known IDs once, without substituting into the resulting names."""
+    ids = sorted((uid for uid in labels if len(uid) >= 3), key=len, reverse=True)
+    if not ids:
+        return text
+
+    def replace(match: re.Match) -> str:
+        uid = match[0]
+        return " " if query else speaker_tag(labels[uid], bot=uid == bot_id)
+
+    return re.sub("|".join(map(re.escape, ids)), replace, text)
 
 
 def extract_sender_name(event: Any) -> str:

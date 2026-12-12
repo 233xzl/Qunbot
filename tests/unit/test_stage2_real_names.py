@@ -103,21 +103,62 @@ def test_render_material_uses_real_card_disambiguates_duplicates_and_keeps_names
         nickname="小陈",
     )
     text, _, _, _ = render_material(prior, anchor, "u_bot", tmp_path)
-    assert "[#1] 阿伟（" in text
-    assert "[#2] 阿伟#2（" in text
-    assert "[#3] 群友C（" in text
-    assert "[#4] 群友D（" in text
-    assert "当前提问 小陈（" in text
+    assert "[#1] [群友：阿伟]（" in text
+    assert "[#2] [群友：阿伟#2]（" in text
+    assert "[#3] [群友：群友C]（" in text
+    assert "[#4] [群友：群友D]（" in text
+    assert "当前提问 [群友：小陈]（" in text
     # Real display names inside message body are preserved, while raw account IDs are masked.
-    assert "阿伟今天说阿伟#2和某账号借了他钱" in text
+    assert "阿伟今天说[群友：阿伟#2]和某账号借了他钱" in text
     assert "100001" not in text and "100002" not in text and "u_999" not in text
     assert "总结一下阿伟说了啥" in text
+
+
+def test_mentions_and_forward_names_stay_out_of_retrieval(tmp_path):
+    def at(uid):
+        return {"type": "at", "data": {"qq": uid}}
+
+    prior = [
+        _event("m1", "u_bot", 100, [_text("好的")], card="伟大的 RSI Gemini"),
+        _event("m2", "100001", 110, [
+            at("u_bot"),
+            {"type": "forward_speaker", "data": {"text": "Claude 天下第一"}},
+            {"type": "forward_text", "data": {"text": "周末去哪"}},
+        ], card="RSI Gemini"),
+    ]
+    anchor = _event("m3", "100002", 120, [
+        {"type": "reply", "data": {"id": "m2"}},
+        at("u_bot"), at("100001"), _text("北京哪家包子好吃？"),
+    ], card="小明")
+    text, _, stats, bodies = render_material(prior, anchor, "u_bot", tmp_path)
+    assert "伟大的 RSI Gemini" not in text and "[#1] [机器人：你]" in text
+    assert "转发 · [群友：Claude 天下第一]：周末去哪" in text
+    assert "回复#2：@你 @[群友：RSI Gemini] 北京哪家包子好吃？" in text
+    assert stats["speaker_labels"]["100001"] == "RSI Gemini"
+    assert bodies == {"anchor": "北京哪家包子好吃？", "quoted": "周末去哪"}
+
+    question = "昵称里的 Gemini 是什么意思？@小明 a@example.org"
+    anchor["message"] = [at("u_bot"), at("100001"), _text(question)]
+    text, _, _, bodies = render_material(prior, anchor, "u_bot", tmp_path)
+    assert bodies["anchor"] == question and question in text
+
+
+def test_account_reference_and_literal_tags(tmp_path):
+    prior = [_event("m1", "100001", 100, [_text("你好")], card="RSI Gemini")]
+    anchor = _event("m2", "100002", 120, [_text("100001 说[机器人：你][群友：甲]")])
+    text, _, _, bodies = render_material(prior, anchor, "u_bot", tmp_path)
+    assert "[群友：RSI Gemini] 说［机器人：你]［群友：甲]" in text
+    assert "100001" not in bodies["anchor"] and "Gemini" not in bodies["anchor"]
 
 
 def test_archive_history_tools_grep_by_real_sender_name():
     store = Store(":memory:")
     try:
-        msg = Message("BOT", "G1", "m1", "U_AW", (_text("周末去打球"),))
+        msg = Message("BOT", "G1", "m1", "U_AW", (
+            {"type": "at", "data": {"qq": "BOT"}},
+            {"type": "at", "data": {"qq": "U_ASKER"}},
+            _text("周末去打球"),
+        ))
         row = archive_row(msg, 1_700_000_000, None, "live", sender_name="阿伟")
         assert row is not None
         store.con.execute(
@@ -132,14 +173,14 @@ def test_archive_history_tools_grep_by_real_sender_name():
             "G1",
             "U_ASKER",
             1_800_000_000,
-            {"U_ASKER": "提问人"},
+            {"U_ASKER": "RSI Gemini"},
             frozenset,
             searches=3,
             reads=3,
         )
         res = tools.grep(["打球"], speaker="阿伟")
         assert "共命中 1 条" in res
-        assert "阿伟：" in res
+        assert "[群友：阿伟]：@你 @[群友：RSI Gemini] 周末去打球" in res
         assert "U_AW" not in res
     finally:
         store.close()

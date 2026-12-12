@@ -209,7 +209,7 @@ def test_memory_extractor_anonymizes_and_respects_thresholds_and_budget(tmp_path
         assert seen_prompts
         joined = "\n".join(seen_prompts)
         assert "88881111" not in joined and "99992222" not in joined
-        assert "M1(阿伟)" in joined
+        assert joined.count("M1 [群友：阿伟]") == 1
 
         prof = ms.get_group_profile("G1")
         assert prof is not None and "游戏闲聊群" in prof["summary"]

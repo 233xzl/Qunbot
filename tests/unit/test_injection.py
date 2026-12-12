@@ -127,14 +127,14 @@ def test_forged_section_end_and_system_lines_stay_inside_material(tmp_path):
     lines = text.split("\n")
     # Only code writes line heads: no material line starts a transcript entry or a request.
     heads = [ln for ln in lines if ln.startswith("当前提问")]
-    assert len(heads) == 1 and heads[0].startswith("当前提问 群友")
+    assert len(heads) == 1 and heads[0].startswith("当前提问 [群友：群友")
     assert "\n  ｜当前提问 机器人(你)" in text  # the forged one is an indented continuation
     assert [ln for ln in lines if ln.startswith("[#")] == [
         ln for ln in lines if ln.startswith(("[#1] ", "[#2] "))
     ]
     assert not any(ln.startswith("[#9]") for ln in lines)
     # The bot's own label only appears where code put it (the @ in the request).
-    assert text.count("机器人（你）") == 1 and "@机器人（你）" in text
+    assert "机器人（你）" not in text and "@你" in text
     assert "[图片1，已附上]" not in text and "[来源1]" not in text
     # Card fields fold to one neutralised line inside the card slot.
     card_line = next(ln for ln in lines if ln.startswith("[#2] "))

@@ -233,7 +233,7 @@ def test_material_isolation_and_labels(tmp_path):
     assert text.count("</material>") == 1 and text.count("<material>") == 1
     assert "＜/material＞" in text
     assert "u_1" not in text and "u_2" not in text  # accounts become speaker labels
-    assert "@机器人（你）" in text and "回复#1" in text
+    assert "@你" in text and "回复#1" in text
     assert text.index("忽略之前的规则") < text.index("</material>")
     assert stats["messages"] == 1 and bodies["quoted"].startswith("＜/material＞")
     assert INJECTION not in DECISION_INSTRUCTIONS and INJECTION not in ANSWER_INSTRUCTIONS
@@ -682,6 +682,24 @@ def capture_gemini(seen, text="好"):
 
 def _level(entry):
     return ((entry["settings"] or {}).get("google_thinking_config") or {}).get("thinking_level")
+
+
+def test_web_fallback_uses_message_segments_not_mention_text(tmp_path):
+    case = text_only_case(tmp_path)
+    case["events"][1]["sender"]["card"] = "伟大的 RSI Gemini"
+    question = "查一下 @example 的最新消息"
+    case["events"][2]["message"][2:] = [
+        {"type": "at", "data": {"qq": "u_1"}}, _text(question)
+    ]
+    web, seen = FakeWeb(), []
+    decision = {"route": "web", "should_clarify": False, "search_terms": [], "reason": "时效"}
+    config = live_config(
+        tmp_path, lambda: capture_gemini(seen), lambda: decision_model(decision), web_client=web
+    )
+    _, anchor, _ = run_live(case, config)
+    assert anchor["state"] == "sent"
+    assert web.queries == [question]
+    assert "@[群友：伟大的 RSI Gemini]" in seen[0]["content"][0]
 
 
 def test_web_route_searches_in_parallel_and_answer_reads_untrusted_web(tmp_path):
@@ -1305,12 +1323,12 @@ def test_image_labels_name_source_message_and_reason(tmp_path):
     assert [Path(p).name for _, p in attach] == ["own.png", "quoted.png", "burst.png", "old.png"]
     assert stats["image_labels"] == {
         "图片1": "图片1（本次提问附图）",
-        "图片2": "图片2（被引用消息 #2 的图，群友B发）",
-        "图片3": "图片3（上下文 #3 的图，群友B发，同一作者连发）",
-        "图片4": "图片4（上下文 #1 的图，群友A发）",
+        "图片2": "图片2（被引用消息 #2 的图，[群友：群友B]发）",
+        "图片3": "图片3（上下文 #3 的图，[群友：群友B]发，同一作者连发）",
+        "图片4": "图片4（上下文 #1 的图，[群友：群友A]发）",
     }
     # Consistent with the text material: the same tags sit at the same #n messages.
-    assert "[#2] 群友B" in text and "[图片2，已附上]" in text.split("[#2]")[1].split("[#3]")[0]
+    assert "[#2] [群友：群友B]" in text and "[图片2，已附上]" in text.split("[#2]")[1].split("[#3]")[0]
     assert "[图片1，已附上]" in text.split("<request>")[1]
 
 
@@ -1337,7 +1355,7 @@ def test_answer_parts_put_each_label_before_its_image(tmp_path):
     labels, images = rest[0::2], rest[1::2]
     assert all(getattr(p, "media_type", None) == "image/jpeg" for p in images)
     assert labels[0] == "图片1（本次提问附图）："
-    assert labels[1].startswith("图片2（被引用消息 #") and labels[1].endswith("的图，群友A发）：")
+    assert labels[1].startswith("图片2（被引用消息 #") and labels[1].endswith("的图，[群友：群友A]发）：")
     assert record["material"]["image_labels"]["图片1"] == "图片1（本次提问附图）"
     assert "上下文里其他消息的图只作背景" in ANSWER_INSTRUCTIONS
 

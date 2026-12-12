@@ -80,8 +80,11 @@ from .materials import (
     MESSAGE_CONTINUATION,
     clean_speaker_name,
     image_section_parts,
+    mention_tag,
     neutralize,
+    replace_accounts,
     section,
+    speaker_tag,
 )
 from .media import MAX_IMAGE_BYTES, MediaUnavailable, sniff_image
 from .models import (
@@ -451,7 +454,8 @@ def render_material(
     """Render prior messages (in order) and the anchor as prompt material.
 
     Returns the text, the image files to attach (tag, path) in priority order, stats,
-    and the anchor/quoted bodies. `stats["image_labels"]` maps each tag to the label put
+    and the anchor/quoted retrieval text (without mentions or speaker labels).
+    `stats["image_labels"]` maps each tag to the label put
     in front of that image part (source message #n, speaker, selection reason from
     `reasons` = trace.context_reasons), so the model can tell the request's own image from
     context images (D-17: do not evaluate the wrong material). Pure function: no I/O
@@ -567,7 +571,7 @@ def render_material(
         if ev is anchor:
             return "本次提问附图"
         uid = str(ev.get("user_id"))
-        who = "提问人" if uid == asker else label(uid)
+        who = "提问人" if uid == asker else speaker_tag(label(uid), bot=uid == bot_id)
         where = f"#{index[mid]}" if mid in index else "不在材料中的消息"
         if quoted is not None and mid == quoted:
             return f"被引用消息 {where} 的图，{who}发"
@@ -701,31 +705,33 @@ def render_material(
         catalog_out.clear()
         catalog_out.update(catalog)
 
-    def member(raw: Any, **kw: Any) -> str:
+    def member(raw: Any, *, query: bool = False, **kw: Any) -> str:
         """Member-written text (message text, card fields): neutralised (SEC-01), raw
         account numbers masked while display names stay readable."""
-        text = _guard(raw, **kw)
-        for uid in sorted(labels, key=len, reverse=True):
-            if len(uid) >= 3:
-                text = text.replace(uid, labels[uid])
+        text = replace_accounts(_guard(raw, **kw), labels, bot_id, query=query)
         return _ACCOUNT.sub("某账号", text)
 
-    def body(ev: dict) -> str:
+    def body(ev: dict, *, query: bool = False) -> str:
         # Member-written parts are neutralised one by one, so the slots written here
         # ([图片1，已附上], [分享卡片：...], @labels) stay recognisable and unforgeable.
         mid = str(ev.get("message_id"))
         out = []
         for k, seg in enumerate(_segments(ev)):
             kind, data = seg.get("type"), seg.get("data") or {}
-            if kind in {"forward", "forward_gap"}:
+            if query and kind not in {"text", "forward_text", "json", "xml"}:
+                # Preserve a word boundary without passing mentions or media labels to retrieval.
+                out.append(" ")
+            elif kind in {"forward", "forward_gap"}:
                 out.append("[转发部分内容未取得]")
             elif kind == "forward_speaker":
-                out.append("\n  转发 · " + member(data.get("text"), single_line=True) + "：")
+                name = clean_speaker_name(data.get("text")) or "未知"
+                out.append("\n  转发 · " + speaker_tag(name) + "：")
             elif kind in {"text", "forward_text"}:
-                out.append(member(data.get("text", ""), continuation=MESSAGE_CONTINUATION))
+                continuation = "\n" if query else MESSAGE_CONTINUATION
+                out.append(member(data.get("text", ""), query=query, continuation=continuation))
             elif kind == "at":
                 qq = str(data.get("qq") or "")
-                out.append("@全体成员 " if qq == "all" else f"@{label(qq)} ")
+                out.append("@全体成员 " if qq == "all" else mention_tag(label(qq), bot=qq == bot_id) + " ")
             elif kind == "image":
                 out.append(image_slots.get((mid, k), "[图片]"))
             elif kind == "face":
@@ -737,10 +743,13 @@ def render_material(
             elif kind in ("json", "xml"):
                 card = parse_card(seg)
                 if card is None:
-                    out.append("[卡片，无法解析]")
+                    out.append(" " if query else "[卡片，无法解析]")
                 else:  # LINK-01: card fields are material
                     fields = [card.get(fk) for fk in ("source", "title", "desc", "url")]
-                    rendered = [member(f, single_line=True, limit=500) for f in fields if f]
+                    rendered = [member(f, query=query, single_line=True, limit=500) for f in fields if f]
+                    if query:
+                        out.append(" " + " ".join(rendered) + " ")
+                        continue
                     if (mid, k) in card_previews:
                         rendered.append(f"封面：{card_previews[(mid, k)]}（可调用 read_images 查看）")
                     out.append("[分享卡片：" + "｜".join(rendered) + "]")
@@ -762,7 +771,7 @@ def render_material(
 
     def head(ev: dict, n: int | None) -> str:
         uid = str(ev.get("user_id"))
-        who = labels[uid] if uid in labels else label(uid)
+        who = speaker_tag(label(uid), bot=uid == bot_id)
         target = _reply_id(ev)
         ref = ""
         if target is not None:
@@ -832,6 +841,10 @@ def render_material(
             if str(e.get("message_id")) in session.shown and isinstance(e.get("time"), (int, float))
         ]
         session.shown_until = max(times) if times else None
+    intro += (
+        " [群友：名字]、[机器人：你] 和 @ 只标明身份和提及对象。"
+        "根据正文、引用和附图判断话题；除非明确讨论昵称，不把昵称中的词当作话题或搜索词。"
+    )
     text = (
         section("material", material_body + notes, intro)
         + "\n"
@@ -858,7 +871,7 @@ def render_material(
         text,
         attach,
         stats,
-        {"anchor": body(anchor), "quoted": body(quoted_ev) if quoted_ev else ""},
+        {"anchor": body(anchor, query=True), "quoted": body(quoted_ev, query=True) if quoted_ev else ""},
     )
 
 
@@ -1797,9 +1810,7 @@ class LiveAgent:
         jobs = [web.read_link(url) for url in links]
         queries: list[str] = []
         if want_search or kb_miss:
-            fallback = re.sub(
-                r"@\S+\s*", "", state.material.anchor_text if state.material else m.text
-            )
+            fallback = state.material.anchor_text if state.material else m.text
             queries = [q for q in terms[: 2 if want_search else 1] or [fallback.strip()[:60]] if q]
         if subject_query and subject_query not in queries:
             queries.append(subject_query)  # D-17: exactly one subject verification search
@@ -2589,7 +2600,7 @@ def history_tool_functions(history) -> list:
         Args:
             keywords: 1 到 5 个关键词，每个至少 2 个字；用词语而不是整句，可换同义词再搜。
             match: "all" 要求全部关键词都出现，"any" 任一出现即可。
-            speaker: 只看某人的发言："提问人"、"机器人"或群成员名片/昵称（或材料中的代称）；留空不限。
+            speaker: 只看某人的发言："提问人"、"机器人"或群成员名片/昵称（含重名后缀，不带方括号和“群友：”）；留空不限。
             since: 起始日期 YYYY-MM-DD，留空不限。
             until: 截止日期 YYYY-MM-DD（含当天），留空不限。
             limit: 最多显示几条，默认 15，最多 30。

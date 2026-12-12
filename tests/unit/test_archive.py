@@ -132,7 +132,7 @@ async def test_grep_is_bound_to_the_group_and_the_request_time():
     out = t.grep(["原神"])
     assert "共命中 2 条" in out  # a4 is after the request, a5 in another group
     assert "开黑" in out and "新角色" not in out and "别的群" not in out
-    assert "机器人（你）（此前的回答，不是证据）" in out
+    assert "[机器人：你]（此前的回答，不是证据）" in out
     assert out.index("记住了") < out.index("开黑")  # newest first
     assert "本群归档最早可查到" in out
     assert t.calls[-1] == {
