@@ -126,7 +126,7 @@ def application_plan(before, after):
             mode = "maintenance"
         if key == "memory.db_path":
             mode = "maintenance"
-        if top == "credential_refs" and "SNOWLUMA_" in key:
+        if top == "credential_refs" and ("SNOWLUMA_" in key or "MILKY_" in key):
             mode = "maintenance"
         changes.append({"field": key, "apply": mode})
     return {"changes": changes, "maintenance": any(x["apply"] == "maintenance" for x in changes)}
@@ -336,6 +336,7 @@ class ServeSession:
             "state": "paused" if self.pause.paused else "running",
             "offline": self.offline,
             "gateway_connected": self.gateway.connected,
+            "gateway_error": getattr(self.gateway, "login_error", None),
             "active": orch.scheduler.total_active,
             "queued": orch.scheduler.waiting_count(),
             "usage": self.usage.report(),
@@ -446,17 +447,17 @@ class RuntimeController:
         async with self.lock:
             plan = application_plan(self.settings, settings)
             session = self.session
-            if session and reload_credentials and not session.offline:
-                from .config import load_snowluma_credentials
+            if session and reload_credentials and not session.offline and not plan["maintenance"]:
+                from .config import load_gateway_credentials
 
-                gateway_creds = load_snowluma_credentials(settings.credentials)
+                gateway_creds = load_gateway_credentials(settings)
                 if (gateway_creds.ws_url, gateway_creds.token) != (
                     session.gateway.url,
                     session.gateway._token,
                 ):
                     plan["maintenance"] = True
                     plan["changes"].append(
-                        {"field": "SnowLuma credentials", "apply": "maintenance"}
+                        {"field": "gateway credentials", "apply": "maintenance"}
                     )
             agent = None
             if session and not plan["maintenance"]:

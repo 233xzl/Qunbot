@@ -65,7 +65,9 @@ class ProcessingReaction:
 
     async def _react(self, key: tuple[str, str, str], rate_limited: bool) -> None:
         try:
-            result = await self._channel.set_msg_emoji_like(key[2], rate_limited=rate_limited)
+            result = await self._channel.set_msg_emoji_like(
+                key[2], group_id=key[1], rate_limited=rate_limited
+            )
         except Exception as exc:  # noqa: BLE001 - never affects the run
             outcome = f"failed_{type(exc).__name__}"
         else:

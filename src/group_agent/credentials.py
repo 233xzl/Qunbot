@@ -29,6 +29,7 @@ def restrict_file(path):
 class CredentialStore:
     fallback: Path = field(repr=False)
     references: object = field(default_factory=dict, repr=False)
+    inactive: frozenset[str] = field(default_factory=frozenset, repr=False)
 
     def read(self):
         from .config import _read_env
@@ -49,7 +50,7 @@ class CredentialStore:
     def check_references(self):
         values = self.read()
         for name in self.references:
-            if not values.get(name):
+            if name not in self.inactive and not values.get(name):
                 raise ConfigError(f"credentials.{name}: unavailable")
 
     def status(self):

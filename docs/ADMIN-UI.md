@@ -40,7 +40,7 @@ qunbot admin serve --instance data/my-agent --demo --port 8765
 
 - 管理密钥：独立于模型和 SnowLuma 凭据；后端仅保存验证摘要。登录换取最长 12 小时的服务端会话，退出即失效，服务重启需要重新登录。
 - 重置管理密钥：`qunbot admin reset-key --instance data/my-agent`。新密钥在终端显示，旧会话在下一请求时失效。
-- 模型和网关凭据：新实例预置 managed 引用。在系统设置的“更新管理型凭据”中选择引用名称、填写值。SnowLuma 需要 `SNOWLUMA_WS_URL` 和 `SNOWLUMA_WS_TOKEN`；其余名称与模型/搜索表单中的引用保持一致。
+- 新实例预置 managed 引用。在系统设置的“更新管理型凭据”中选择引用名称、填写值。OneBot 使用 `SNOWLUMA_WS_URL` 和 `SNOWLUMA_WS_TOKEN`，Milky 使用 `MILKY_HTTP_URL` 和 `MILKY_ACCESS_TOKEN`。使用 Milky 的实例可保存草稿后点击“测试 Milky 连接”，核对当前账号、事件连接和协议端信息。
 - 外部凭据：引用来源设为 file/env，值由外部维护；修改后点击“重新加载凭据”。模型/搜索客户端更新后供新请求使用，网关凭据改变需停止引擎并重新启动。
 - 浏览器只接收凭据来源与配置状态；原始密钥不返回、不写入 URL 或 localStorage。
 

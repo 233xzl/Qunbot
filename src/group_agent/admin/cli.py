@@ -22,7 +22,13 @@ def initialize(instance, source=None):
         data = tomllib.loads(Path(__file__).with_name("example.toml").read_text("utf-8"))
         data["instance_root"] = str(instance)
         data.pop("prompts", None)
-        names = {"SNOWLUMA_WS_URL", "SNOWLUMA_WS_TOKEN", data["web"]["api_key_env"]}
+        names = {
+            "SNOWLUMA_WS_URL",
+            "SNOWLUMA_WS_TOKEN",
+            "MILKY_HTTP_URL",
+            "MILKY_ACCESS_TOKEN",
+            data["web"]["api_key_env"],
+        }
         for model in data["models"].values():
             if isinstance(model, dict):
                 names.update(

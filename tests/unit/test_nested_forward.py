@@ -47,6 +47,28 @@ async def test_onebot_inline_nodes_keep_paths_and_internal_senders(tmp_path):
     assert f.stats["inline"] == 2
 
 
+async def test_milky_inline_nodes_keep_paths_and_internal_senders(tmp_path):
+    from group_agent.milky import MessageIds, _segments
+
+    nodes = [
+        {"sender_id": uid, "sender_name": "小林", "segments": [segment("text", text=text)]}
+        for uid, text in [(123456, "内部原话"), (789012, "屏蔽内容")]
+    ]
+    milky = _segments([segment("forward", messages=nodes)], MessageIds("BOT"))
+    onebot = segment("node", uin=123456, name="转述者", content=milky)
+    anchor = event(segment("forward", message=[onebot]))
+    f = resolver(blocked={"789012"})
+    await f.expand(anchor)
+    text = render_material([], anchor, "bot", tmp_path)[0]
+    assert "F1.1.1.1" in text and "转发内发言人：小林" in text
+    assert "内部原话" in text and "屏蔽内容" not in text and "123456" not in text
+    assert f.stats["inline"] == 2
+    direct = segment("forward", message=[segment("text", text="直传原文")])
+    converted = event(*_segments([direct], MessageIds("BOT")))
+    await f.expand(converted)
+    assert "直传原文" in render_material([], converted, "bot", tmp_path)[0]
+
+
 async def test_card_previews_repeated_ids_and_shared_limits(tmp_path):
     fetched = []
 

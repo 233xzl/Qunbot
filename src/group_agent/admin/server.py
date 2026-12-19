@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .. import received_groups
-from ..config import ConfigError, MODELS_SCALARS, _models
+from ..config import ConfigError, MODELS_SCALARS, _models, load_gateway_credentials
 from ..config_service import ConfigService, load_bundle, materialize, schema
 from ..credentials import prepare_provider_keys
 from ..memory import MemoryStore
@@ -46,6 +46,18 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
 
     def active():
         return load_bundle(service.root, overrides)
+
+    def credential_store(settings):
+        # Older instances have a managed fallback file but no Milky references.
+        store = settings.credentials
+        if store.fallback == instance / "private" / "credentials.env":
+            from dataclasses import replace
+
+            refs = dict(store.references)
+            for key in ("MILKY_HTTP_URL", "MILKY_ACCESS_TOKEN"):
+                refs.setdefault(key, {"source": "managed", "key": key, "path": str(store.fallback)})
+            return replace(store, references=refs)
+        return store
 
     controller = RuntimeController(
         active().settings, **{"dry_models": demo, "offline": demo, **(controller_options or {})}
@@ -122,6 +134,7 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
         current = service.status()
         return {
             **controller.status(),
+            "gateway_protocol": controller.settings.gateway_protocol,
             "demo": demo,
             "target_revision": current["revision"],
             "pending": current["revision"] != controller.settings.published_revision,
@@ -166,7 +179,7 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
             "published_revision": service.status()["revision"],
             "schema": schema(),
             "overrides": overrides,
-            "credentials": draft.settings.credentials.status(),
+            "credentials": credential_store(draft.settings).status(),
         }
 
     def group_catalog():
@@ -327,6 +340,29 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
         )[:50]
         return [json.loads(p.read_text("utf-8")) for p in paths]
 
+    @app.post("/api/gateway/check")
+    async def check_gateway():
+        from ..gateway import GatewayError
+        from ..milky import MilkyGateway
+        import asyncio
+        import websockets
+
+        if demo:
+            raise ConfigError("模拟模式下无法连接网关")
+        draft = service.root / "draft.toml"
+        settings = load_bundle(draft if draft.is_file() else service.root).settings
+        if settings.gateway_protocol != "milky":
+            raise ConfigError("请先保存 Milky 协议配置")
+        creds = load_gateway_credentials(settings)
+        gateway = MilkyGateway(creds.ws_url, creds.token, bot_id=settings.bot_id)
+        try:
+            async with asyncio.timeout(10):
+                return await gateway.probe()
+        except (GatewayError, OSError, TimeoutError, websockets.WebSocketException):
+            if gateway.login_error == "account_mismatch":
+                raise ConfigError("登录账号与机器人账号不匹配") from None
+            raise ConfigError("Milky 连接失败，请检查网关地址、令牌和登录状态") from None
+
     @app.post("/api/credentials/reload")
     async def reload_credentials():
         return await controller.apply_config(active().settings, reload_credentials=True)
@@ -335,8 +371,8 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
     async def credentials(request: Request):
         data = await body(request)
         settings = active().settings
-        settings.credentials.update(data.get("name"), data.get("action"), data.get("value"))
-        if str(data.get("name", "")).startswith("SNOWLUMA_"):
+        credential_store(settings).update(data.get("name"), data.get("action"), data.get("value"))
+        if str(data.get("name", "")).startswith(("SNOWLUMA_", "MILKY_")):
             return {"state": "pending_maintenance"}
         try:
             return await controller.apply_config(settings, reload_credentials=True)

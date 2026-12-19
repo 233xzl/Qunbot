@@ -377,6 +377,9 @@ async function render() {
   updateBadge();
   const content = $("#content");
   if (page === "overview") {
+    const gatewayLabel = status.gateway_protocol === "milky" ? "Milky" : "OneBot";
+    const gatewayState = status.gateway_connected ? "已连接" :
+      status.gateway_error === "account_mismatch" ? "账号不匹配" : "未连接";
     const [u, rows] = await Promise.all([
       api(`usage?period=${trendPeriod}&dimension=${dimension}`),
       api("requests?limit=5"),
@@ -391,7 +394,7 @@ async function render() {
         : "") +
       panel(
         "运行状态",
-        `<div class="status-line"><span><i class="dot ${status.gateway_connected ? "green" : ""}"></i>${status.demo ? "模拟模式 · 无外部连接" : status.gateway_connected ? "SnowLuma 已连接" : "SnowLuma 未连接"}</span><span class="muted">运行 ${status.active || 0} · 排队 ${status.queued || 0}</span></div>${status.error ? `<div class="notice">${esc(status.error)}</div>` : ""}${status.pending ? '<div class="notice">有待应用配置；维护类修改需停止引擎后重新启动。</div>' : ""}`,
+        `<div class="status-line"><span><i class="dot ${status.gateway_connected ? "green" : ""}"></i>${status.demo ? "模拟模式 · 无外部连接" : gatewayLabel + " " + gatewayState}</span><span class="muted">运行 ${status.active || 0} · 排队 ${status.queued || 0}</span></div>${status.error ? `<div class="notice">${esc(status.error)}</div>` : ""}${status.pending ? '<div class="notice">有待应用配置；维护类修改需停止引擎后重新启动。</div>' : ""}`,
         controls(),
       ) +
       `<div class="monitor-toolbar">${selectFilter("trend-period", "时间范围", periods, trendPeriod)}<span class="muted">北京时间 · ${["today", "yesterday", "24h"].includes(trendPeriod) ? "按小时" : "按日"}</span></div>` +
@@ -760,7 +763,7 @@ function field(path, value, definition = {}) {
   if (isBool)
     input = `<select data-path="${data}" data-kind="bool" id="${id}"><option value="true" ${value ? "selected" : ""}>${esc(settingsText.t("common.on"))}</option><option value="false" ${!value ? "selected" : ""}>${esc(settingsText.t("common.off"))}</option></select>`;
   else if (settingsText.enums[key]) {
-    const options = [
+    const options = key === "gateway_protocol" ? settingsText.enums[key] : [
       ...new Set(["", ...settingsText.enums[key], ...(value ? [value] : [])]),
     ];
     input = `<select data-path="${data}" id="${id}">${options.map((v) => `<option value="${esc(v)}" ${v === (value ?? "") ? "selected" : ""}>${esc(v ? settingsText.value(path, v) : settingsText.t("common.empty"))}</option>`).join("")}</select>`;
@@ -1228,6 +1231,23 @@ function renderEditor() {
         },
       );
     };
+  if ($("#reload-credentials") && cfg.data.serve?.gateway_protocol === "milky" && !status.demo) {
+    const check = document.createElement("button");
+    check.className = "secondary";
+    check.textContent = "测试 Milky 连接";
+    $("#reload-credentials").after(check);
+    check.onclick = async () => {
+      check.disabled = true;
+      try {
+        await api("gateway/check", {});
+        toast("Milky 已连接，登录账号一致");
+      } catch (e) {
+        toast(e.message);
+      } finally {
+        check.disabled = false;
+      }
+    };
+  }
   if ($("#reload-credentials"))
     $("#reload-credentials").onclick = async () => {
       try {

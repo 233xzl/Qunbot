@@ -138,7 +138,7 @@ class ReplyBackfill:
             return "limit", None
         self._inflight.add(key)
         try:
-            data = await self.api.get_msg(rid)
+            data = await self.api.get_msg(rid, group_id=group_id)
         except GatewayError as exc:
             self._remember_failure(key)
             return f"failed_{exc.kind}", None

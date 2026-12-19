@@ -21,7 +21,7 @@ from typing import Any
 from .admission import AccessPolicy, AccessSnapshot, RequestSink
 from .backfill import ReplyBackfill
 from .contracts import Message
-from .gateway import OneBotApi, OneBotGateway, ReceiveOnly
+from .gateway import OneBotApi, ReceiveOnly, create_gateway
 from .intake import EventIntake
 from .store import Store
 
@@ -77,6 +77,7 @@ async def run_shadow(
     backfill_replies: bool = False,
     backfill_counts: Counter[str] | None = None,
     media_factory: Callable[[OneBotApi], Any] | None = None,
+    protocol: str = "onebot",
 ) -> Counter[str]:
     """Receive events until `stop` is set, reconnecting with capped backoff.
 
@@ -92,10 +93,13 @@ async def run_shadow(
         actions.add("get_msg")
     if media_factory is not None:
         actions.add("get_image")
-    gateway = OneBotGateway(
+    gateway = create_gateway(
+        protocol,
         url,
         token,
         ingestor.handle,
+        bot_id=ingestor.bot_id,
+        con=ingestor.store.con,
         allow_actions=bool(actions),
         actions=frozenset(actions) or None,
         connect=connect,

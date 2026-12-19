@@ -34,7 +34,7 @@ class FakeChannel:
         self.result = result or ReactionResult("ok")
         self.error = error
 
-    async def set_msg_emoji_like(self, message_id, *, rate_limited=False, timeout=5.0):
+    async def set_msg_emoji_like(self, message_id, *, group_id, rate_limited=False, timeout=5.0):
         self.calls.append(message_id)
         if self.error is not None:
             raise self.error

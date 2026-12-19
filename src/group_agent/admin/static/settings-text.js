@@ -4,6 +4,7 @@ const settingsText = (() => {
   let chinese = {},
     selected = {};
   const enums = {
+    gateway_protocol: ["onebot", "milky"],
     decision_mode: ["lightweight", "model"],
     answer_thinking: [
       "auto",
@@ -35,6 +36,7 @@ const settingsText = (() => {
     const parts = Array.isArray(path) ? [...path] : path.split(".");
     const flat = {
       serve_db: "serve.db_path",
+      gateway_protocol: "serve.gateway_protocol",
       knowledge_db: "knowledge.db_path",
       shadow_db: "shadow.db_path",
       model_breaker_failures: "models.breaker_failures",

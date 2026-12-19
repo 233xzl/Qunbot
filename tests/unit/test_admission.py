@@ -111,7 +111,7 @@ def test_redelivery_after_retention_removed_message_does_not_request_again():
 
 async def test_backfilled_message_never_triggers():
     class Api:
-        async def get_msg(self, message_id):
+        async def get_msg(self, message_id, *, group_id):
             return {
                 "message_type": "group",
                 "group_id": "G1",

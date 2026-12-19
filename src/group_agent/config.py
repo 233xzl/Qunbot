@@ -159,6 +159,7 @@ class Settings:
     # Read-only sync of the bot account's own messages from SnowLuma's message store
     # (self_sync.py); `snowluma_db` None = <SnowLuma data>/<bot_id>/messages.db.
     self_sync: bool = True
+    gateway_protocol: str = "onebot"
     self_sync_interval_s: float = 5.0
     snowluma_db: Path | None = field(default=None, repr=False)
     # D-20: "processing" reaction on admitted requests (`reaction.py`); off in the shadow
@@ -257,7 +258,12 @@ class Settings:
     def credentials(self):
         from .credentials import CredentialStore
 
-        return CredentialStore(self.secrets_file, self.credential_refs)
+        unused = (
+            {"MILKY_HTTP_URL", "MILKY_ACCESS_TOKEN"}
+            if self.gateway_protocol == "onebot"
+            else {"SNOWLUMA_WS_URL", "SNOWLUMA_WS_TOKEN"}
+        )
+        return CredentialStore(self.secrets_file, self.credential_refs, frozenset(unused))
 
     @property
     def limits(self) -> RuntimeLimits:
@@ -993,6 +999,9 @@ def parse_settings(data: dict, path: Path) -> Settings:
     knowledge_path = Path(knowledge_db)
     if not knowledge_path.is_absolute():
         knowledge_path = (path.resolve().parent / knowledge_path).resolve()
+    protocol = serve.get("gateway_protocol", "onebot")
+    if protocol not in ("onebot", "milky"):
+        raise ConfigError("serve.gateway_protocol: expected onebot or milky")
     self_sync = serve.get("self_sync", True)
     if not isinstance(self_sync, bool):
         raise ConfigError("serve.self_sync: expected true or false")
@@ -1065,7 +1074,8 @@ def parse_settings(data: dict, path: Path) -> Settings:
         serve_db=serve_path,
         knowledge_db=knowledge_path,
         fallback_reply=fallback_reply.strip(),
-        self_sync=self_sync,
+        self_sync=self_sync and protocol == "onebot",
+        gateway_protocol=protocol,
         self_sync_interval_s=sync_interval,
         snowluma_db=snowluma_path,
         processing_reaction=reaction,
@@ -1111,6 +1121,28 @@ def _read_env(path: Path) -> dict[str, str]:
         key, value = line.split("=", 1)
         values[key.strip()] = value.strip().strip('"').strip("'")
     return values
+
+
+def load_gateway_credentials(settings: Settings) -> SnowLumaCredentials:
+    if settings.gateway_protocol == "onebot":
+        return load_snowluma_credentials(settings.credentials)
+    values = _read_env(settings.credentials)
+    address = values.get("MILKY_HTTP_URL", "").rstrip("/")
+    token = values.get("MILKY_ACCESS_TOKEN", "")
+    try:
+        u = urlsplit(address)
+        if (
+            u.scheme != "http" or u.hostname not in LOOPBACK_HOSTS or not u.port
+            or u.username is not None or u.password is not None or u.query or u.fragment
+            or not re.fullmatch(r"(/[A-Za-z0-9_-]+)*", u.path)
+            or address != u.geturl()
+        ):
+            raise ValueError
+    except ValueError:
+        raise ConfigError("MILKY_HTTP_URL: expected local http://host:port[/path]") from None
+    if not token or not token.isascii() or not token.isprintable():
+        raise ConfigError("MILKY_ACCESS_TOKEN: required")
+    return SnowLumaCredentials(f"ws://{u.netloc}{u.path}/event", token)
 
 
 def load_snowluma_credentials(path: Path) -> SnowLumaCredentials:

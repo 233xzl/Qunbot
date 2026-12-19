@@ -1057,6 +1057,7 @@ version = "0.6.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "pillow" },
     { name = "pydantic-ai-slim", extra = ["anthropic", "google", "openai"] },
     { name = "tomli-w" },
@@ -1075,6 +1076,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115,<1" },
+    { name = "httpx", specifier = ">=0.27,<1" },
     { name = "pillow", specifier = ">=11,<13" },
     { name = "pydantic-ai-slim", extras = ["anthropic", "google", "openai"], specifier = ">=1,<2" },
     { name = "tomli-w", specifier = ">=1,<2" },

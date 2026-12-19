@@ -342,8 +342,10 @@ function bindProviders() {
 function managedChoices() {
   const labels = new Map(
     Object.entries({
-      SNOWLUMA_WS_URL: "QQ 网关地址",
-      SNOWLUMA_WS_TOKEN: "QQ 网关令牌",
+      SNOWLUMA_WS_URL: "OneBot 网关地址",
+      SNOWLUMA_WS_TOKEN: "OneBot 网关令牌",
+      MILKY_HTTP_URL: "Milky HTTP 根地址",
+      MILKY_ACCESS_TOKEN: "Milky 访问令牌",
     }),
   );
   for (const group of ["connections", "models"])

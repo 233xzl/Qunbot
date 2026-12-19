@@ -64,6 +64,7 @@ GROUPS = {
     "budgets": {"deadline_seconds", "context_messages", "daily_cost_cny"},
     "serve": {
         "db_path",
+        "gateway_protocol",
         "fallback_reply",
         "self_sync",
         "self_sync_interval_s",
@@ -477,6 +478,8 @@ def build_bundle(data: dict, path: Path, overrides=None) -> ConfigBundle:
     from .gemini_search import SEARCH_PROMPT
 
     effective_data = plain(settings)
+    if settings.gateway_protocol == "onebot":
+        effective_data.pop("gateway_protocol")
     if not settings.group_profiles:
         effective_data.pop("group_profiles")  # preserve pre-profile published digests
     # Fields added after 0.2.0 leave the digest of revisions that keep their defaults alone.

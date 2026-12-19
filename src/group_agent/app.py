@@ -16,7 +16,7 @@ import sys
 import time
 
 from .admission import AccessPolicy, RecordOnly
-from .config import ConfigError, load_snowluma_credentials
+from .config import ConfigError, load_gateway_credentials
 from .media import ImageSourcePolicy, MediaCollector
 from .pipeline import Pipeline
 from .retention import periodic_cleanup, run_cleanup
@@ -59,7 +59,7 @@ def shadow_main(parser, settings, args) -> int:
     if settings.bot_id == "BOT":
         parser.error("shadow: identity.bot_id is the example placeholder; use local settings")
     try:
-        credentials = load_snowluma_credentials(settings.credentials)
+        credentials = load_gateway_credentials(settings)
     except ConfigError as exc:
         parser.error(str(exc))
     db_path = args.db or settings.shadow_db
@@ -124,6 +124,7 @@ def shadow_main(parser, settings, args) -> int:
             backfill_replies=args.backfill_replies,
             backfill_counts=backfill_counts,
             media_factory=media_factory if args.collect else None,
+            protocol=settings.gateway_protocol,
         )
         results = await asyncio.gather(shadow, *tasks)
         return results[0]
@@ -303,7 +304,7 @@ def main(argv=None) -> int:
     mode.add_argument(
         "--shadow",
         action="store_true",
-        help="receive group messages/recalls from local SnowLuma into the store; never sends",
+        help="receive group messages/recalls from the local QQ gateway; never sends",
     )
     mode.add_argument(
         "--cleanup",

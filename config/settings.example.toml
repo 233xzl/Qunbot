@@ -23,6 +23,7 @@ usd_cny = 6.7
 usd_cny_date = "2026-11-14"
 
 [serve]
+gateway_protocol = "onebot"
 db_path = "data/serve/serve.sqlite3"  # --serve store, relative to instance_root
 # D-21: fixed reply when every answer attempt fails (recorded like an answer, run marked
 # fallback_reply; clarify/teaching unaffected). "" = no reply. Default: the old bot's wording.

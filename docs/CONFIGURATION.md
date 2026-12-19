@@ -158,6 +158,14 @@ uv run qunbot config prompts --settings config/settings.toml
 
 该预览与模型调用共用组装函数。发布时提示词会复制进版本目录，后续编辑草稿文件不会改变已发布版本。
 
+## QQ 网关
+
+`serve.gateway_protocol` 可取 `onebot`（默认）或 `milky`，切换后需重新启动 Agent。Milky 使用本机 `MILKY_HTTP_URL` 和 `MILKY_ACCESS_TOKEN`。例如网关前缀为 `/qq` 时，填写 `http://127.0.0.1:3000/qq`。程序会按[协议](https://milky.ntqqrev.org/guide/communication)自动附加事件和 API 路径。机器人 QQ 号须与网关登录账号一致。
+
+Milky 模式自动停用 SnowLuma 的 `self_sync`。发送回执与机器人自身消息按群号和群内序号去重。旧归档保留原 ID。跨协议引用需要事先核对本地历史映射，未匹配的旧 ID 不会作为 Milky 序号发送。
+
+只收消息时可运行 `qunbot --shadow --settings <实例>/config-history --duration 60`。该命令会写入独立的影子消息库，不启动回答模型和发送通道。
+
 ## 凭据
 
 原 `secrets_file` 与 `*_env` 字段继续工作。需要明确来源或通过面板管理时添加引用：

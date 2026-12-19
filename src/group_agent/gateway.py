@@ -296,6 +296,16 @@ def parse_event(event: Any, bot_id: str) -> Event:
 # -- gateway --------------------------------------------------------------------------
 
 
+def create_gateway(protocol, url, token, on_event, *, bot_id, con, **kwargs):
+    if protocol == "milky":
+        from .milky import MilkyGateway
+
+        return MilkyGateway(url, token, on_event, bot_id=bot_id, con=con, **kwargs)
+    if protocol != "onebot":
+        raise ValueError("unknown gateway protocol")
+    return OneBotGateway(url, token, on_event, **kwargs)
+
+
 class OneBotGateway:
     """One forward WebSocket for events and read-only actions.
 
@@ -303,6 +313,8 @@ class OneBotGateway:
     order; it may be sync or async. Async handlers run on one consumer task, so they may
     call `self.call(...)`.
     """
+
+    group_scoped_ids = False
 
     def __init__(
         self,
@@ -479,6 +491,17 @@ class OneBotGateway:
                 future.set_exception(GatewayDisconnected(kind))
 
     # -- connection loop ------------------------------------------------------------
+    async def _open(self, connect):
+        return await connect(
+            self.url,
+            additional_headers={"Authorization": f"Bearer {self._token}"},
+            max_size=MAX_FRAME_BYTES,
+            open_timeout=10,
+        )
+
+    def _decode(self, frame):
+        return json.loads(frame)
+
     async def run(self, stop: asyncio.Event) -> Counter[str]:
         """Receive until `stop` is set, reconnecting with capped backoff.
 
@@ -496,12 +519,7 @@ class OneBotGateway:
         try:
             while not stop.is_set():
                 try:
-                    raw = await connect(
-                        self.url,
-                        additional_headers={"Authorization": f"Bearer {self._token}"},
-                        max_size=MAX_FRAME_BYTES,
-                        open_timeout=10,
-                    )
+                    raw = await self._open(connect)
                 except Exception as exc:
                     self.stats["connect_failures"] += 1
                     self.log(f"connect failed: {type(exc).__name__}; retry in {delay:.0f}s")
@@ -554,9 +572,11 @@ class OneBotGateway:
         async for frame in connection:
             self.stats["frames"] += 1
             try:
-                payload = json.loads(frame)
+                payload = self._decode(frame)
             except (TypeError, ValueError):
                 self.stats["bad_frames"] += 1
+                continue
+            if payload is None:
                 continue
             if is_action_response(payload):
                 self._resolve(payload)
@@ -663,7 +683,12 @@ class ReactionChannel:
         self._bucket = TokenBucket(rate_per_second, 2, clock)
 
     async def set_msg_emoji_like(
-        self, message_id: str, *, rate_limited: bool = False, timeout: float = 5.0
+        self,
+        message_id: str,
+        *,
+        group_id: str | None = None,
+        rate_limited: bool = False,
+        timeout: float = 5.0,
     ) -> ReactionResult:
         if isinstance(message_id, bool) or not isinstance(message_id, (str, int)):
             return ReactionResult("failed", "bad_message_id")
@@ -673,6 +698,8 @@ class ReactionChannel:
             return ReactionResult("failed", "rate_limited")
         emoji_id = self._limited_emoji_id if rate_limited else self._emoji_id
         params = {"message_id": _platform_id(message_id), "emoji_id": emoji_id, "set": True}
+        if self._gateway.group_scoped_ids:
+            params["group_id"] = group_id
         try:
             await self._gateway._request(REACTION_ACTION, params, timeout, self._grant, None)
         except ActionFailed as exc:
@@ -728,8 +755,11 @@ class OneBotApi:
             raise ActionFailed("bad_response")
         return data
 
-    async def get_msg(self, message_id: str | int, **kw) -> dict:
-        return await self._dict("get_msg", {"message_id": _platform_id(message_id)}, **kw)
+    async def get_msg(self, message_id: str | int, *, group_id=None, **kw) -> dict:
+        params = {"message_id": _platform_id(message_id)}
+        if getattr(self.gateway, "group_scoped_ids", False):
+            params["group_id"] = group_id
+        return await self._dict("get_msg", params, **kw)
 
     async def get_image(self, file: str, **kw) -> ImageInfo:
         if not isinstance(file, str) or not file:

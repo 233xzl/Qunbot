@@ -46,7 +46,7 @@ class FakeApi:
     def __init__(self, messages=None, error=None):
         self.messages, self.error, self.calls = messages or {}, error, []
 
-    async def get_msg(self, message_id):
+    async def get_msg(self, message_id, *, group_id):
         self.calls.append(message_id)
         if self.error is not None:
             raise self.error

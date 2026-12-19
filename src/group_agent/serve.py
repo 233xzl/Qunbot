@@ -31,8 +31,8 @@ from typing import Any
 
 from .admission import AccessPolicy, RequestQueue
 from .backfill import ReplyBackfill
-from .config import ModelCredentials, Settings, load_model_credentials, load_snowluma_credentials
-from .gateway import READ_ONLY_ACTIONS, OneBotApi, OneBotGateway, RecallEvent, parse_event
+from .config import ModelCredentials, Settings, load_gateway_credentials, load_model_credentials
+from .gateway import READ_ONLY_ACTIONS, OneBotApi, RecallEvent, create_gateway, parse_event
 from . import received_groups
 from .group_info import GroupInfoCache, GroupInfoTool
 from .intake import EventIntake
@@ -318,6 +318,8 @@ async def _run_serve(
     the live answer sender (`LiveSender.deliver`), or is only recorded without live send."""
     owner_control = settings.owner_control if owner_control is None else owner_control
     self_sync = settings.self_sync if self_sync is None else self_sync
+    if settings.gateway_protocol == "milky":
+        self_sync = False
     reaction = settings.processing_reaction if reaction is None else reaction
     live_send = settings.live_send if live_send is None else live_send
     from .runtime import ServeSession
@@ -326,7 +328,7 @@ async def _run_serve(
     credentials = (
         SnowLumaCredentials("ws://127.0.0.1:1", "offline")
         if offline
-        else load_snowluma_credentials(settings.credentials)
+        else load_gateway_credentials(settings)
     )
     db_path.parent.mkdir(parents=True, exist_ok=True)
     media_root.mkdir(parents=True, exist_ok=True)
@@ -388,10 +390,13 @@ async def _run_serve(
             if isinstance(parsed, RecallEvent):
                 holder["orchestrator"].on_recall(parsed.group_id, parsed.message_id)
 
-    gateway = OneBotGateway(
+    gateway = create_gateway(
+        "onebot" if offline else settings.gateway_protocol,
         credentials.ws_url,
         credentials.token,
         on_event,
+        bot_id=settings.bot_id,
+        con=store.con,
         allow_actions=True,
         actions=READ_ONLY_ACTIONS,
         connect=connect,
