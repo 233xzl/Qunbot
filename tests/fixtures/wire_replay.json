@@ -1,0 +1,6 @@
+[
+  {"id": 101, "category": "tech_ai", "title": "OpenAI 发布新的模型工具", "summary": "开发者社区讨论其代理能力", "importance": 2.0},
+  {"id": 102, "category": "macro_geo", "title": "全球央行公布利率决定", "summary": "市场关注通胀与货币政策", "importance": 3.5},
+  {"id": 103, "category": "acg_game", "title": "某游戏更新活动开启", "summary": "玩家社区公布新角色", "importance": 1.0},
+  {"id": 102, "category": "macro_geo", "title": "重复事件", "summary": "应按 id 去重", "importance": 3.5}
+]
