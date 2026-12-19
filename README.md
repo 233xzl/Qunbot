@@ -2,7 +2,7 @@
 
 Qunbot 是一个 QQ 群聊机器人后端。SnowLuma 通过 OneBot 提供消息连接，Qunbot 负责群聊上下文、模型调用、搜索、显式教学和回复发送。每个群可以继承全局配置，也可以单独指定人设、模型和每日预算。
 
-当前包版本为 **0.5.1**。下载和升级步骤见下文，各版本变化见[更新日志](CHANGELOG.md)。运行 `uv run --locked qunbot --version` 可查看本地版本号。
+当前包版本为 **0.6.0**。下载和升级步骤见下文，各版本变化见[更新日志](CHANGELOG.md)。运行 `uv run --locked qunbot --version` 可查看本地版本号。
 
 ## 一条命令部署 WebUI
 
@@ -35,6 +35,8 @@ Windows 安装完成后，可用仓库内的 `.\qunbot.cmd` 代替 `uv run qunbo
 ```powershell
 .\qunbot.cmd admin start --instance data/production
 ```
+
+升级到 0.6.0 前，请先备份实例数据库和配置。若旧版本启用过长期记忆且没有显式设置 `memory.db_path`，请核对[旧记忆库位置与恢复步骤](docs/CONFIGURATION.md#memory-recovery)。新版本保留已写入的会话参数。想采用新窗口时，请核对全局与单群的 `max_tokens = 10000`、`hard_max_tokens = 16000` 和 `carry_turns = 3`。换段接续需要开启群会话并设置 `compaction = "recent"`，主动查群历史需要开启群聊归档与回答工具。
 
 更新代码并执行 `uv sync --locked` 后，用一条命令重启该实例。
 

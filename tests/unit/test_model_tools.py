@@ -71,6 +71,8 @@ def test_multiround_async_tools_and_usage():
         )
     )
     assert text == "final" and record.responses == 3
+    assert record.history_input_bound == 0
+    assert record.tool_result_bound == 2 * (len(repr("found:test")) + 4)
     assert record.usage == Usage(input=300, output=60, thinking=0, requests=3)
     assert len(ledger.records) == 3 and ledger.pending == 0
     assert ledger.spent == pytest.approx(record.cost_cny)

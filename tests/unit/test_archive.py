@@ -171,8 +171,9 @@ async def test_read_shows_neighbours_before_the_request_only():
     h, base = seeded()
     t = tools(h, base + 150)
     t.grep(["周五见"])
-    out = t.read("h1", before=5, after=5)
-    assert "→ [h1]" in out and "开黑" in out and "记住了" in out
+    ref = next(iter(t.refs))
+    out = t.read(ref, before=5, after=5)
+    assert f"→ [{ref}]" in out and "开黑" in out and "记住了" in out
     assert "新角色" not in out
     assert "编号" in t.read("h99")
 

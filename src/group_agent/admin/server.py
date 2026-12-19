@@ -141,7 +141,13 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
     async def get_config():
         draft_path = service.root / "draft.toml"
         draft = load_bundle(draft_path) if draft_path.is_file() else load_bundle(service.root)
-        from ..persona import CORRECTIONS, LEGACY_PERSONA, prompt_options
+        from ..persona import (
+            CORRECTIONS,
+            LEGACY_PERSONA,
+            configured_tools,
+            for_tools,
+            prompt_options,
+        )
         from ..gemini_search import SEARCH_PROMPT
 
         prompts = dict(draft.settings.prompts)
@@ -151,9 +157,9 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
             "prompts": prompts,
             "default_persona": LEGACY_PERSONA,
             "prompt_defaults": {
-                **prompt_options(draft.settings),
+                **prompt_options(draft.settings, preview=True),
                 "persona": LEGACY_PERSONA,
-                "evidence": CORRECTIONS,
+                "evidence": for_tools(CORRECTIONS, configured_tools(draft.settings)),
                 "search": SEARCH_PROMPT,
             },
             "draft_revision": draft.revision if draft_path.is_file() else None,

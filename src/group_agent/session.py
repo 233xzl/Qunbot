@@ -40,6 +40,7 @@ import hashlib
 from typing import Any, Callable
 from uuid import uuid4
 
+from .archive import ArchiveSource
 from .config import SessionSpec
 
 # Bump when the session rendering changes: old sessions restart instead of mixing styles.
@@ -57,6 +58,15 @@ class Turn:
     answer: str
     answer_time: float
     answer_id: str | None
+
+
+def event_authors(event: dict) -> set[str]:
+    """Track forwarded authors for block checks without treating them as group speakers."""
+    authors = {str(event.get("user_id"))}
+    for part in event.get("message", ()):
+        if part.get("type") == "forward_speaker" and (uid := part["data"].get("user_id")):
+            authors.add(str(uid))
+    return authors
 
 
 def carried_events(turns: list[Turn], bot_id: str) -> list[dict]:
@@ -94,7 +104,14 @@ def carried_events(turns: list[Turn], bot_id: str) -> list[dict]:
     return out
 
 
-def session_key(spec: Any, instructions: str, tools: list[str]) -> str:
+def session_key(
+    spec: Any,
+    instructions: str,
+    tools: list[str],
+    *,
+    collecting: bool = True,
+    memory_enabled: bool = False,
+) -> str:
     """Identity of what a cached prefix depends on besides the turns themselves."""
     text = "\x1f".join(
         [
@@ -103,6 +120,8 @@ def session_key(spec: Any, instructions: str, tools: list[str]) -> str:
             str(getattr(spec, "model", "")),
             str(getattr(spec, "protocol", "")),
             instructions,
+            # A previous turn can contain injected memory even with zero search calls.
+            f"collecting={collecting},memory={memory_enabled}",
             *sorted(tools),
         ]
     )
@@ -124,6 +143,9 @@ class GroupSession:
     next_number: int = 1
     known: set[str] = field(default_factory=set)  # message ids shown in committed turns
     attached_images: set[tuple[str, int]] = field(default_factory=set)  # (mid, seg_idx) actually attached
+    partial: set[str] = field(default_factory=set)  # only excerpts were shown
+    archive_refs: dict[str, ArchiveSource] = field(default_factory=dict)
+    archive_carry: set[ArchiveSource] = field(default_factory=set)
     memory_revision: int = 0
     users: set[str] = field(default_factory=set)  # authors of known messages
     answer_ids: set[str] = field(default_factory=set)  # QQ ids of committed answers
@@ -151,12 +173,15 @@ class SessionView:
     cutoff_time: float | None
     spec: SessionSpec
     attached_images: frozenset[tuple[str, int]] = frozenset()
+    archive_refs: dict[str, ArchiveSource] = field(default_factory=dict)
+    archive_carry: set[ArchiveSource] = field(default_factory=set)
     memory_revision: int = 0
     carry: list[dict] = field(default_factory=list)  # first turn of a compacted segment
     # Filled by the run while rendering / answering.
     request: dict | None = None  # the request event of this turn
     quoted: tuple[dict, ...] = ()
     shown: set[str] = field(default_factory=set)  # message ids rendered in this turn
+    partial: set[str] = field(default_factory=set)
     shown_images: set[tuple[str, int]] = field(default_factory=set)
     shown_memory_revision: int | None = None
     shown_users: set[str] = field(default_factory=set)
@@ -221,12 +246,15 @@ class SessionManager:
             # Labels and numbers continue, so carried lines keep the names seen so far.
             current.labels, current.names = dict(old.labels), dict(old.names)
             current.numbers, current.next_number = dict(old.numbers), old.next_number
+            # Carried answers may depend on archive evidence. Keep the validity
+            # checks but retire ids whose tool results left the visible history.
+            current.archive_carry = old.archive_carry.union(old.archive_refs.values())
             current.turns = list(turns)
             current.carry = carried_events(turns, bot_id)
             # Recalls and blocks of carried messages still invalidate the new segment.
             members = [e for e in current.carry if not e.get("_carried_answer")]
             current.known = {str(e.get("message_id")) for e in members}
-            current.users = {str(e.get("user_id")) for e in members}
+            current.users = {uid for e in members for uid in event_authors(e)}
             self.sessions[slot] = current
             reason = f"compacted_{reason}"
         elif reason != "continued" or current is None:
@@ -246,7 +274,10 @@ class SessionManager:
             next_number=current.next_number,
             # A compacted segment's first turn shows its carried messages afresh.
             known=frozenset(current.known) if current.version else frozenset(),
+            partial=set(current.partial) if current.version else set(),
             attached_images=frozenset(current.attached_images) if current.version else frozenset(),
+            archive_refs=dict(current.archive_refs),
+            archive_carry=set(current.archive_carry),
             memory_revision=current.memory_revision if current.version else 0,
             answer_ids=frozenset(current.answer_ids),
             cutoff_time=current.cutoff_time,
@@ -277,6 +308,8 @@ class SessionManager:
         current.labels, current.names = view.labels, view.names
         current.numbers, current.next_number = view.numbers, view.next_number
         current.known = set(view.known) | view.shown
+        current.partial = view.partial
+        current.archive_refs = dict(view.archive_refs)
         current.attached_images = set(view.attached_images) | view.shown_images
         if view.shown_memory_revision is not None:
             current.memory_revision = view.shown_memory_revision

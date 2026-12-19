@@ -318,6 +318,9 @@ class CallRecord:
     # None = no quota applied (relay, no account book, unknown query count).
     free_queries: int | None = None
     model_id: str | None = None
+    # Diagnostic input bounds for a tool loop, separate from provider usage/charges.
+    history_input_bound: int = 0
+    tool_result_bound: int = 0
 
     def as_dict(self) -> dict:
         data = asdict(self)
@@ -692,6 +695,7 @@ class LiveModel:
     ):
         """Run Pydantic AI with per-request accounting, including validation retries."""
         from pydantic_ai import Agent, BinaryContent
+        from pydantic_ai.messages import ToolReturnPart
         from pydantic_ai.models.wrapper import WrapperModel
         from pydantic_ai.usage import UsageLimits
 
@@ -702,6 +706,9 @@ class LiveModel:
         settings = self.settings(pin_output_tool=record.mode == "tool", thinking_level=thinking)
         # A real output ceiling is required for the pending-request reservation.
         settings.setdefault("max_tokens", self.expected_output)
+
+        if message_history:
+            record.history_input_bound = _input_token_bound(message_history)
 
         class MeteredModel(WrapperModel):
             async def request(self, messages, model_settings, model_request_parameters):
@@ -732,6 +739,10 @@ class LiveModel:
                 )
                 owner.ledger.reserve(estimate)
                 requests.append(item)
+                # Count each newly returned payload once, not at every later round.
+                for part in messages[-1].parts:
+                    if isinstance(part, ToolReturnPart):
+                        record.tool_result_bound += _input_token_bound(part.content)
                 started = time.perf_counter()
                 try:
                     response = await self.wrapped.request(

@@ -72,13 +72,13 @@ class SessionSpec:
 
     enabled: bool = False
     idle_minutes: int = 20
-    max_tokens: int = 8000
+    max_tokens: int = 10000
     max_age_minutes: int = 120
     max_new_messages: int = 40  # group messages added per turn (the most recent ones)
     compaction: str = "off"  # off | recent
-    hard_max_tokens: int = 12000
+    hard_max_tokens: int = 16000
     hot_seconds: int = 180
-    carry_turns: int = 2
+    carry_turns: int = 3
 
 
 SESSION_MINIMUMS = {

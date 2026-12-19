@@ -73,6 +73,8 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from .cards import is_bilibili, message_cards, parse_card, text_urls
 from .config import ModelSpec
+from .context_budget import GAP_SECONDS, allocate, excerpt
+from .context_strategies import DYNAMIC_MESSAGES
 from .contracts import Context, FallbackModel, Message
 from .knowledge_search import KnowledgeSnapshot
 from .materials import (
@@ -96,9 +98,10 @@ from .models import (
     ModelCallError,
     build_pai_model,
 )
-from .persona import ANSWER_INSTRUCTIONS, REPLY_CONTRACT
+from .persona import ANSWER_INSTRUCTIONS, REPLY_CONTRACT, for_tools
 from .replay.vclock import real_time
 from .runflow import AgentFailure, RunTrace
+from .session import event_authors
 from .teaching import KnowledgeRecord
 from .web import DeepSeekWebClient, SafeHttp, WebTool
 
@@ -424,6 +427,8 @@ IMAGE_RELATIONS = {
     "quote_neighbour_before": "被引用消息的前文",
     "quote_neighbour_after": "被引用消息的后文",
     "recent_chat": "近期群聊",
+    "group_continues": "可能承接其他群友的问答",
+    "group_followup_chain": "可能承接的原问题",
 }
 # Heading of the `recent_chat` slice in <material>: background only, never a request list.
 RECENT_CHAT_HEADING = "近期群聊（仅帮助理解话题，可能与本题无关；不要回答其中别人的请求）："
@@ -450,6 +455,7 @@ def render_material(
     *,
     allow_image_tool: bool = False,
     catalog_out: dict[str, dict[str, Any]] | None = None,
+    message_limit: int = DYNAMIC_MESSAGES,
 ) -> tuple[str, list[tuple[str, Path | bytes]], dict, dict[str, str]]:
     """Render prior messages (in order) and the anchor as prompt material.
 
@@ -467,10 +473,24 @@ def render_material(
     messages since the previous turn that the context strategy did not pick) are background
     and attach no image.
     """
-    labels: dict[str, str] = session.labels if session is not None else {bot_id: "机器人（你）"}
+    # Selection is provisional until the rendered lines have been costed. Do not
+    # grant session numbers, labels or image access to dropped messages.
+    anchor_id = str(anchor.get("message_id"))
+    distinct = {}
+    for ev in events:
+        mid = str(ev.get("message_id"))
+        if mid != anchor_id and (mid not in distinct or distinct[mid].get("_session_only")):
+            distinct[mid] = ev
+    events = list(distinct.values())
+    labels = dict(session.labels) if session is not None else {bot_id: "机器人（你）"}
+    shown_images = set()
     labels.setdefault(bot_id, "机器人（你）")
     letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     known: frozenset[str] = session.known if session is not None else frozenset()
+    # An explicit new question about an excerpt may need a different passage.
+    # Re-read the currently visible original, retaining the same session number.
+    if session is not None and _reply_id(anchor) in session.partial:
+        known = known - {_reply_id(anchor)}
     attached_before: frozenset[tuple[str, int]] = (
         getattr(session, "attached_images", frozenset()) if session is not None else frozenset()
     )
@@ -510,16 +530,16 @@ def render_material(
                 labels[uid] = _assign_unique(sender_by_uid[uid])
             else:
                 label(uid)
-    anchor_id = str(anchor.get("message_id"))
     if session is None:
         index: dict[str, Any] = {str(ev.get("message_id")): i + 1 for i, ev in enumerate(events)}
     else:
+        numbers, next_number = dict(session.numbers), session.next_number
         for ev in ordered:
             mid = str(ev.get("message_id"))
-            if mid not in session.numbers:
-                session.numbers[mid] = session.next_number
-                session.next_number += 1
-        index = {mid: f"m{n}" for mid, n in session.numbers.items()}
+            if mid not in numbers:
+                numbers[mid] = next_number
+                next_number += 1
+        index = {mid: f"m{n}" for mid, n in numbers.items()}
     quoted = _reply_id(anchor)
     # Image priority: anchor, quoted message, then the rest from most recent.
     order = [anchor] + [e for e in events if str(e.get("message_id")) == quoted]
@@ -680,7 +700,7 @@ def render_material(
                     slot_text = f"[{tag}，已附上]"
                     image_slots[(mid, k)] = slot_text
                     if session is not None and not ev.get("_session_only"):
-                        session.shown_images.add((mid, k))
+                        shown_images.add((mid, k))
                 else:
                     diagnostic.update(status="deferred", reason=None)
                     slot_text = f"[{tag}，未附上，可调用 read_images 查看]"
@@ -695,7 +715,7 @@ def render_material(
                 slot_text = f"[{tag}，已附上]"
                 image_slots[(mid, k)] = slot_text
                 if session is not None:
-                    session.shown_images.add((mid, k))
+                    shown_images.add((mid, k))
                 if was_known:
                     known_unattached.setdefault(mid, []).append(slot_text)
             else:
@@ -723,12 +743,21 @@ def render_material(
                 out.append(" ")
             elif kind in {"forward", "forward_gap"}:
                 out.append("[转发部分内容未取得]")
+                if data.get("preview"):
+                    out.append("（仅预览：" + member(data["preview"], single_line=True, limit=300) + "）")
             elif kind == "forward_speaker":
                 name = clean_speaker_name(data.get("text")) or "未知"
-                out.append("\n  转发 · " + speaker_tag(name) + "：")
+                if data.get("path"):
+                    path = member(data["path"], single_line=True, limit=40)
+                    out.append(f"\n  转发 {path} · [转发内发言人：{name}]：")
+                else:
+                    out.append("\n  转发 · " + speaker_tag(name) + "：")
             elif kind in {"text", "forward_text"}:
                 continuation = "\n" if query else MESSAGE_CONTINUATION
                 out.append(member(data.get("text", ""), query=query, continuation=continuation))
+                if kind == "forward_text" and not query and data.get("page"):
+                    page = member(data["page"], single_line=True, limit=24)
+                    out.append(f"…［长转发预览，编号 {page}，仅原提问轮可读取］")
             elif kind == "at":
                 qq = str(data.get("qq") or "")
                 out.append("@全体成员 " if qq == "all" else mention_tag(label(qq), bot=qq == bot_id) + " ")
@@ -764,6 +793,9 @@ def render_material(
         relation, method = relation_of(ev)
         if relation == "urges":
             return "［提问人此前未回答的请求，现在被催促］"
+        if relation == "group_continues":
+            why = "共同词项" if method == "shared_terms" else "近期承接措辞"
+            return f"［可能承接的其他群友问答（{why}），按本题判断，指代不清可追问］"
         if relation == "quote_context" and quoted in index:
             side = "前文" if method.endswith("before") else "后文"
             return f"［被引用消息 #{index[quoted]} 的{side}］"
@@ -779,34 +811,96 @@ def render_material(
         tag = f"[#{n}] " if n is not None else ""
         return f"{tag}{who}（{_clock(ev.get('time'))}）{mark(ev)}{ref}："
 
+    rows = {}
+    sizes = {}
+    last_time = None
+    for ev in events:
+        mid = str(ev.get("message_id"))
+        relation, method = relation_of(ev)
+        n = index[mid]
+        background = relation == "recent_chat" or bool(ev.get("_session_only"))
+        if mid in known:
+            if background and mid not in known_unattached:
+                continue
+            why = IMAGE_RELATIONS.get(method) or IMAGE_RELATIONS.get(relation)
+            extra_imgs = "、".join(known_unattached.get(mid, ()))
+            desc = "，".join(p for p in (why, f"含 {extra_imgs}" if extra_imgs else "") if p)
+            prefix, content = f"#{n}", f"（{desc}）" if desc else ""
+        else:
+            prefix, content = head(ev, n), body(ev)
+            if background and not ev.get("_carried"):
+                ts = ev.get("time")
+                if ts and last_time and ts - last_time >= GAP_SECONDS:
+                    prefix = f"［间隔约 {int((ts - last_time) / 60)} 分钟］\n" + prefix
+                last_time = ts
+        rows[mid] = (prefix, content, background)
+        sizes[mid] = len(prefix) + len(content) + 1
+
+    allocation = allocate(events, sizes, reasons or {}, quoted, message_limit)
+    if len(allocation) < len(events):
+        # Rebuild labels, gap lengths and image catalog for a strictly smaller set.
+        # The first pass retains at most 40 events and loads no image bytes.
+        kept = [ev for ev in events if str(ev["message_id"]) in allocation]
+        result = render_material(
+            kept,
+            anchor,
+            bot_id,
+            media_root,
+            max_images,
+            gaps,
+            reasons,
+            session,
+            allow_image_tool=allow_image_tool,
+            catalog_out=catalog_out,
+            message_limit=message_limit,
+        )
+        result[2]["budget"]["dropped"] += len(sizes) - len(allocation)
+        return result
+
     main_lines, recent_lines, carried_lines, urged_index = [], [], [], None
     earlier_refs: list[str] = []
-    for i, ev in enumerate(events):
-        relation, method = relation_of(ev)
+    question = body(anchor, query=True)
+    clipped = dynamic_tokens = background_tokens = 0
+    for ev in events:
         mid = str(ev.get("message_id"))
-        n = i + 1 if session is None else index[mid]
-        if relation == "urges" and urged_index is None:
-            urged_index = n
-        if mid in known:  # session: shown in an earlier turn, referred to by number
-            why = IMAGE_RELATIONS.get(method) or IMAGE_RELATIONS.get(relation)
-            if relation != "recent_chat" or mid in known_unattached:
-                extra_imgs = "、".join(known_unattached.get(mid, ()))
-                desc_parts = [p for p in (why, f"含 {extra_imgs}" if extra_imgs else "") if p]
-                earlier_refs.append(f"#{n}" + (f"（{'，'.join(desc_parts)}）" if desc_parts else ""))
+        prefix, content, background = rows[mid]
+        if relation_of(ev)[0] == "urges" and urged_index is None:
+            urged_index = index[mid]
+        room = allocation[mid] - len(prefix) - 1
+        if session is not None and mid not in known:
+            if len(content) > room:
+                session.partial.add(mid)
+            else:
+                session.partial.discard(mid)
+        if len(content) > room:
+            content = excerpt(content, room, question)
+            clipped += 1
+        line = prefix + content
+        dynamic_tokens += len(line) + 1
+        if mid in known:
+            earlier_refs.append(line)
             continue
         if session is not None and not ev.get("_carried_answer"):
             session.shown.add(mid)
-            session.shown_users.add(str(ev.get("user_id")))
-        line = head(ev, n) + body(ev)
+            session.shown_users.update(event_authors(ev))
         if ev.get("_carried"):
             carried_lines.append((ev.get("_carried_order", 0), line))
-            continue
-        background = relation == "recent_chat" or bool(ev.get("_session_only"))
-        (recent_lines if background else main_lines).append(line)
+        elif background:
+            background_tokens += len(line) + 1
+            recent_lines.append(line)
+        else:
+            main_lines.append(line)
+    if session is not None:
+        session.labels, session.numbers, session.next_number = labels, numbers, next_number
+        session.shown_images.update(shown_images)
     anchor_line = head(anchor, None if session is None else index[anchor_id]) + body(anchor)
     notes = ""
     if gaps:
         notes = "\n材料缺口：" + "、".join(sorted(set(gaps)))
+    if clipped:
+        notes += "\n材料缺口：有删节的消息仅展示片段，缺少关键原文时请对方引用原消息并指明要看的词或段落。"
+    if last_time and anchor.get("time") and anchor["time"] - last_time >= GAP_SECONDS:
+        notes += f"\n最后一条背景消息距提问约 {int((anchor['time'] - last_time) / 60)} 分钟。"
     if session is not None and not session.fresh:
         material_body = "\n".join(main_lines) if main_lines else "（没有新选入的上文）"
         if recent_lines:
@@ -834,7 +928,7 @@ def render_material(
         )
     if session is not None:
         session.shown.add(anchor_id)
-        session.shown_users.add(str(anchor.get("user_id")))
+        session.shown_users.update(event_authors(anchor))
         times = [
             float(e.get("time"))
             for e in [*events, anchor]
@@ -853,7 +947,16 @@ def render_material(
     quoted_ev = next((e for e in events if str(e.get("message_id")) == quoted), None)
     stats = {
         "messages": len(events),
+        "budget": {
+            "dynamic_tokens_est": dynamic_tokens,
+            "background_tokens_est": background_tokens,
+            "request_tokens_est": len(anchor_line),
+            "clipped": clipped,
+            "dropped": 0,
+            "references": len(earlier_refs),
+        },
         "recent_chat": len(recent_lines),
+        "carried": len(carried_lines),
         "urged_index": urged_index,
         "images_total": total,
         "images_unavailable": unavailable,
@@ -871,7 +974,7 @@ def render_material(
         text,
         attach,
         stats,
-        {"anchor": body(anchor, query=True), "quoted": body(quoted_ev, query=True) if quoted_ev else ""},
+        {"anchor": question, "quoted": body(quoted_ev, query=True) if quoted_ev else ""},
     )
 
 
@@ -968,6 +1071,7 @@ class RunState:
     quoted_present: bool = False
     request_images: bool = False
     recent_same_user: bool = False
+    group_candidate: bool = False
     time_sensitive: bool = False  # decision flag or the time_hint code rule
     prior_events: list = field(default_factory=list)  # context events before the request
     session: Any = None  # session.SessionView whose turn answered (committed after sending)
@@ -1156,7 +1260,7 @@ class LiveAgent:
         anchor = events[key]
         ids = list(trace.context_ids)
         quoted = _reply_id(anchor)
-        if quoted and quoted not in ids:
+        if quoted and quoted not in ids and getattr(replay, "strategy_name", None) != "C":
             row = replay.store.lookup(replay.settings.bot_id, trace.group_id, quoted)
             anchor_row = replay.store.lookup(
                 replay.settings.bot_id, trace.group_id, trace.message_id
@@ -1209,6 +1313,10 @@ class LiveAgent:
             and _readable(e)
             for e in prior
         )
+        state.group_candidate = any(
+            reasons.get(str(e.get("message_id")), "").startswith("group_continues/")
+            for e in prior
+        )
         state.prior_events = prior
         catalog: dict[str, dict[str, Any]] = {}
         text, attach, stats, bodies = render_material(
@@ -1221,6 +1329,9 @@ class LiveAgent:
             getattr(trace, "context_reasons", None),
             allow_image_tool=self._allow_image_tool(trace),
             catalog_out=catalog,
+            message_limit=getattr(
+                getattr(replay, "limits", None), "context_messages", DYNAMIC_MESSAGES
+            ),
         )
         text, images, image_labels = await self._load_images(state, text, attach, stats, bodies)
         state.request_images = any(
@@ -1269,14 +1380,31 @@ class LiveAgent:
             prior += [e for e in view.carry if str(e.get("message_id")) != trace.message_id]
             prior.sort(key=lambda e: e.get("time") or 0)
         if not view.fresh:
+            # Already answered turns are present in model history. Do not replay
+            # their bot echo or reintroduce unseen old background on a later turn.
+            def relevant(ev):
+                mid = str(ev.get("message_id"))
+                if mid == quoted_id:
+                    return True
+                reason = trace.context_reasons.get(mid, "")
+                return mid not in view.answer_ids and not reason.startswith("recent_chat/")
+
+            prior = [ev for ev in prior if relevant(ev)]
             feed = getattr(replay, "session_events", None)
             have = {str(e.get("message_id")) for e in prior} | {trace.message_id}
-            for ev in feed(trace, message, seq, view.cutoff_time, view.spec.max_new_messages) if feed else []:
-                mid = str(ev.get("message_id"))
-                if mid in have or mid in view.known or mid in view.answer_ids:
-                    continue
-                have.add(mid)
-                prior.append({**ev, "_session_only": True})
+            if feed and view.spec.max_new_messages > 0:
+                scan = max(view.spec.max_new_messages, getattr(replay, "history_limit", 0))
+                extra = feed(trace, message, seq, view.cutoff_time, scan)
+                additions = []
+                for ev in reversed(extra):
+                    mid = str(ev.get("message_id"))
+                    if mid in have or mid in view.known or mid in view.answer_ids:
+                        continue
+                    have.add(mid)
+                    additions.append({**ev, "_session_only": True})
+                    if len(additions) >= view.spec.max_new_messages:
+                        break
+                prior.extend(reversed(additions))
             prior.sort(key=lambda e: e.get("time") or 0)
         catalog: dict[str, dict[str, Any]] = {}
         text, attach, stats, bodies = render_material(
@@ -1290,13 +1418,16 @@ class LiveAgent:
             session=view,
             allow_image_tool=self._allow_image_tool(trace),
             catalog_out=catalog,
+            message_limit=getattr(
+                getattr(replay, "limits", None), "context_messages", DYNAMIC_MESSAGES
+            ),
         )
         text, images, image_labels = await self._load_images(state, text, attach, stats, bodies)
         state.record["session_material"] = {
-            k: stats[k] for k in ("messages", "recent_chat", "images_attached", "chars")
+            k: stats[k] for k in ("messages", "recent_chat", "images_attached", "chars", "budget")
         }
         if view.carry:
-            state.record["session_material"]["carried"] = len(view.carry)
+            state.record["session_material"]["carried"] = stats["carried"]
         return Material(
             text,
             images,
@@ -1334,6 +1465,7 @@ class LiveAgent:
                 stats.setdefault("image_load_failures", []).append(
                     {"image": tag, "reason": type(exc).__name__}
                 )
+        stats["budget"]["image_parts"] = len(images)
         stats["images_loaded"] = len(images)
         stats["images_attached"] = len(images)
         stats["chars"] = len(text)
@@ -1533,7 +1665,12 @@ class LiveAgent:
             for segment in _segments(anchor)
             if segment.get("type") == "text"
         ).strip()
-        if not (state.quoted_present or state.request_images or state.recent_same_user):
+        if not (
+            state.quoted_present
+            or state.request_images
+            or state.recent_same_user
+            or state.group_candidate
+        ):
             if len(text) <= 4:
                 return "sparse_request"
         # A short reply can inherit its capability request from the directly quoted
@@ -1932,7 +2069,16 @@ class LiveAgent:
         state.record["latency_total_s"] = round(self.replay.now() - trace.arrived_at, 3)
         return text
 
-    def _session_view(self, trace: RunTrace, instructions: str, tools: list[str]):
+    def _session_view(
+        self,
+        trace: RunTrace,
+        instructions: str,
+        tools: list[str],
+        *,
+        collecting: bool,
+        memory_enabled: bool,
+        history,
+    ):
         """The group session this run continues (`session.py`), or None: sessions off for
         the group, a degraded-cost run, or a host without sessions."""
         host = self.replay
@@ -1944,13 +2090,25 @@ class LiveAgent:
             return None
         from .session import session_key
 
+        def valid(session):
+            if history is not None:
+                return host.session_valid(session, before=history.before)
+            return getattr(host, "session_valid", lambda _: True)(session)
+
         return manager.begin(
             host.settings.bot_id,
             trace.group_id,
-            session_key(self.gemini.spec, instructions, tools),
+            session_key(
+                self.gemini.spec,
+                instructions,
+                # Page access belongs to this question's material, not the group policy.
+                [name for name in tools if name != "read_forward"],
+                collecting=collecting,
+                memory_enabled=memory_enabled,
+            ),
             spec,
             host.platform_now(),
-            getattr(host, "session_valid", lambda _: True),
+            valid,
         )
 
     def model_note(self) -> str:
@@ -2071,22 +2229,14 @@ class LiveAgent:
         mem_spec = (
             settings_obj.memory_for_group(trace.group_id) if settings_obj is not None else None
         )
-        if cfg.memory_enabled is not None:
-            mem_on = (
-                mem_store is not None
-                and cfg.memory_enabled
-                and (
-                    settings_obj is None
-                    or trace.group_id not in settings_obj.collection.disabled_groups
-                )
-            )
-        else:
-            mem_on = (
-                mem_store is not None
-                and mem_spec is not None
-                and mem_spec.enabled
-                and trace.group_id not in settings_obj.collection.disabled_groups
-            )
+        enabled = cfg.memory_enabled
+        if enabled is None:
+            enabled = mem_spec is not None and mem_spec.enabled
+        collecting = settings_obj is None or (
+            trace.group_id not in settings_obj.collection.disabled_groups
+            and trace.group_id not in settings_obj.blocked_groups
+        )
+        mem_on = mem_store is not None and enabled and collecting
         mem_searches = mem_spec.searches if mem_spec is not None else cfg.memory_searches
         blocked_users = frozenset(getattr(settings_obj, "blocked_users", ()) or ())
         memory_tools = None
@@ -2181,7 +2331,6 @@ class LiveAgent:
             return tag
 
         if cfg.answer_tools and state.web is not None and trace.cost_mode == "normal":
-            state.web.on_cover_image = register_cover_image
 
             async def web_search(query: str) -> str:
                 """检索必要的外部事实，返回本次来源与摘要；综合摘要未逐句核实。"""
@@ -2203,7 +2352,10 @@ class LiveAgent:
                     await state.web.read_link(url)
                     return state.web.tool_result(start)
 
-            tools = [web_search, read_url]
+            if state.web.budget.left["search"]:
+                tools.append(web_search)
+            if state.web.budget.left["read"]:
+                tools.append(read_url)
         session_spec_fn = getattr(self.replay, "session_spec", None)
         session_on = bool(
             getattr(self.replay, "sessions", None) is not None
@@ -2345,13 +2497,38 @@ class LiveAgent:
                         )
                     return ToolReturn(return_value=payload)
 
+            if state.web is not None:
+                state.web.on_cover_image = register_cover_image
             tools.append(read_images)
+        forward = getattr(trace, "_forward_pages", None)
+        if forward is not None and cfg.answer_tools and trace.cost_mode == "normal":
+
+            async def read_forward(ref: str, offset: int = 0, limit: int = 1500) -> str:
+                """按需读取本题长转发正文。转发内姓名仅属于转发内容，不能用于判断本群身份。
+
+                Args:
+                    ref: 本次材料中长转发预览给出的完整编号。
+                    offset: 从第几个字符开始，默认 0，下一页用上页结束位置。
+                    limit: 本页字符数，1 到 2000。
+                """
+                status, result = forward.read(
+                    ref, offset, limit,
+                    lambda mid, authors: self.replay.forward_visible(trace, mid, authors),
+                )
+                trace.tool_calls.append({"name": "read_forward", "status": status})
+                return result
+
+            tools.append(read_forward)
         if history is not None:
             tools += history_tool_functions(history)
         if memory_tools is not None:
             from .memory import memory_tool_functions
 
             tools += memory_tool_functions(memory_tools)
+        tool_names = [t.__name__ for t in tools]
+        instructions = for_tools(
+            cfg.prompt_text.get("answer", ANSWER_INSTRUCTIONS), set(tool_names)
+        )
         # Fixed roles (V2): primary answer model, then the fallback role. The historical
         # same-model HIGH -> LOW retry is kept only when explicitly enabled.
         retry_low = (
@@ -2403,7 +2580,7 @@ class LiveAgent:
                     BoundCall(
                         self.deepseek,
                         "answer",
-                        cfg.prompt_text.get("answer", ANSWER_INSTRUCTIONS),
+                        instructions,
                         parts,
                         image_fallback_timeout,
                         sink,
@@ -2413,7 +2590,7 @@ class LiveAgent:
                 BoundCall(
                     self.deepseek,
                     "answer",
-                    cfg.prompt_text.get("answer", ANSWER_INSTRUCTIONS),
+                    instructions,
                     text_parts or parts,
                     fallback_timeout,
                     sink,
@@ -2422,8 +2599,10 @@ class LiveAgent:
             # The skipped Gemini attempt is part of the run's record.
             state.record["breaker_skips"] = state.record.get("breaker_skips", 0) + 1
         else:
-            instructions = cfg.prompt_text.get("answer", ANSWER_INSTRUCTIONS)
-            view = self._session_view(trace, instructions, [t.__name__ for t in tools])
+            view = self._session_view(
+                trace, instructions, tool_names, collecting=collecting, memory_enabled=mem_on,
+                history=history,
+            )
             primary_parts, session_kw = parts, {}
             if view is not None:
                 state.record["session"] = {
@@ -2439,6 +2618,11 @@ class LiveAgent:
                     view = None
                 else:
                     view_holder[0] = view
+                    if history is not None:
+                        # The stateless decision pass may assign a different anonymous
+                        # name. Resolve speakers against the actual answer transcript.
+                        history.labels = dict(view.labels)
+                        history.refs.update(view.archive_refs)
                     active_catalog.clear()
                     active_catalog.update(turn.image_catalog)
                     loaded_detail.clear()
@@ -2480,7 +2664,7 @@ class LiveAgent:
                     BoundCall(
                         self.gemini,
                         "answer",
-                        cfg.prompt_text.get("answer", ANSWER_INSTRUCTIONS),
+                        instructions,
                         parts,
                         retry_timeout,
                         sink,
@@ -2491,7 +2675,7 @@ class LiveAgent:
                 BoundCall(
                     self.deepseek,
                     "answer",
-                    cfg.prompt_text.get("answer", ANSWER_INSTRUCTIONS),
+                    instructions,
                     parts,
                     fallback_timeout,
                     sink,
@@ -2562,6 +2746,9 @@ class LiveAgent:
         out = winner.session_out
         if out is not None and out.get("messages") is not None and view is not None:
             view.messages, view.tokens = out["messages"], int(out.get("tokens") or 0)
+            if history is not None:
+                view.archive_refs = dict(history.refs)
+                view.labels.update(history.labels)
             state.session = view  # joins the session once the answer was delivered
             state.record["session"]["answered"] = True
             state.record["session"]["tokens"] = view.tokens
@@ -2573,10 +2760,8 @@ class LiveAgent:
 
 
 HISTORY_NOTE = (
-    "可用 grep_group_history / read_group_history 查本群更早的聊天记录：提问涉及之前、上次、"
-    "谁说过、约定，或群里的梗、外号、术语而材料里没有时先查；查到的是群成员过去的发言，"
-    "需结合上下文判断，你自己以前的回答只说明当时怎么答的，不能当作证据。没查到就如实说。"
-    "若出现 群友A 这类匿名代称不要在回答里写出；已知群名片/昵称可自然称呼，但禁止输出 QQ 号。"
+    "群历史中命中项和邻句可能来自不同群友，按发言人和时间核对。你以前的回答不能当作事实依据。"
+    "没查到就如实说明。回答不用群友A等匿名代称，已知群名片或昵称可自然称呼，禁止输出 QQ 号。"
 )
 
 
@@ -2585,13 +2770,13 @@ def history_tool_functions(history) -> list:
 
     async def grep_group_history(
         keywords: list[str],
-        match: str = "all",
+        match: str = "auto",
         speaker: str = "",
         since: str = "",
         until: str = "",
-        limit: int = 15,
+        limit: int = 8,
     ) -> str:
-        """搜索本群更早的聊天记录（文字归档，新的在前），只含本次提问之前的消息。
+        """搜索提问之前本群的文字归档，返回匹配发言和标明归属的相邻发言。
 
         提问涉及之前、上次、谁说过、约定，或群里的梗、外号、术语而材料里没有时使用；
         群内术语在本地知识没有命中时先查这里，再考虑联网。结果是群成员过去的发言，
@@ -2599,11 +2784,11 @@ def history_tool_functions(history) -> list:
 
         Args:
             keywords: 1 到 5 个关键词，每个至少 2 个字；用词语而不是整句，可换同义词再搜。
-            match: "all" 要求全部关键词都出现，"any" 任一出现即可。
+            match: "auto" 优先完整匹配，随后按命中词数、短语和时间排序。"all" 须全部出现，"any" 任一出现，后两种按时间倒序。
             speaker: 只看某人的发言："提问人"、"机器人"或群成员名片/昵称（含重名后缀，不带方括号和“群友：”）；留空不限。
             since: 起始日期 YYYY-MM-DD，留空不限。
             until: 截止日期 YYYY-MM-DD（含当天），留空不限。
-            limit: 最多显示几条，默认 15，最多 30。
+            limit: 最多显示几条命中，默认 8，最多 30。
         """
         return history.grep(keywords, match, speaker, since, until, limit)
 
@@ -2611,13 +2796,13 @@ def history_tool_functions(history) -> list:
         """读取群历史中某条消息及其前后的消息原文。
 
         Args:
-            ref: grep_group_history 结果中的编号，如 h3。
+            ref: 逐字复制本群当前会话中 grep_group_history 返回的完整编号，失效时重新搜索。
             before: 读取它之前几条，0 到 10。
             after: 读取它之后几条，0 到 10。
         """
         return history.read(ref, before, after)
 
-    return [grep_group_history, read_group_history]
+    return [grep_group_history, read_group_history] if history.left["read"] else [grep_group_history]
 
 
 def live_agent_factory(config: LiveConfig):

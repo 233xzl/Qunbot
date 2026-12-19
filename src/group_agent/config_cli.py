@@ -54,7 +54,7 @@ def main(argv):
             elif args.action == "effective":
                 result = effective(bundle)
             elif args.action == "prompts":
-                result = dict(prompt_options(bundle.settings))
+                result = dict(prompt_options(bundle.settings, preview=True))
             elif args.action == "migrate":
                 result = migrate(bundle, args.output)
             else:

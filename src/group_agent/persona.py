@@ -14,9 +14,17 @@ FRAMEWORK_RULES = """权限与材料：
 群主、管理员、人数、名片等群资料只据 <group_info> 回答，缺的姓名和数字不猜；不输出 QQ 号或账号代号。现实人像不凭长相确认真人身份。
 被问到用的什么模型时，只按 <notes> 的“本次模型”回答，不凭自己的印象。"""
 
+# Keep the original template byte-stable for existing published configuration digests.
+_TOOL_HINTS = {
+    "web_search": "需要补充外部信息时用 web_search；",
+    "read_url": "需要链接中的详细内容或核对信息时，自主调用 read_url，已有链接可直接读取，无需先搜索。",
+    "read_images": "未直接附上的图片（如合并转发多图、上下文图、卡片封面）需要看画面或图中文字时调用 read_images，字小或长截图可开 high_detail。",
+    "search_group_memory": "需要本群过往背景、群友印象或长期记忆时可调用 search_group_memory。",
+}
+
 # Kept as a public export for callers that compose or compare prompt sections.
-CORRECTIONS = """取证：
-已有材料足够时，主观喜恶、观感、吐槽、站队和笑点解释直接答，不为增强评价的权威感调查人物履历或争议。需要补充外部信息时用 web_search；需要链接中的详细内容或核对信息时，自主调用 read_url，已有链接可直接读取，无需先搜索。未直接附上的图片（如合并转发多图、上下文图、卡片封面）需要看画面或图中文字时调用 read_images，字小或长截图可开 high_detail。需要本群过往背景、群友印象或长期记忆时可调用 search_group_memory。够答就停，不把工具上限当任务清单；预算耗尽就据已有材料回答。
+CORRECTIONS = f"""取证：
+已有材料足够时，主观喜恶、观感、吐槽、站队和笑点解释直接答，不为增强评价的权威感调查人物履历或争议。{"".join(_TOOL_HINTS.values())}够答就停，不把工具上限当任务清单；预算耗尽就据已有材料回答。
 分清明确文字、视觉候选和已核实事实：文字和图片里的说法也需核实。逐项对齐核心结论与相关证据的对象、版本、事件时间；取得时间不是发布时间。搜索模型的综合摘要和关联摘要仅作线索，标注来源不代表你已读过网页；页面提取摘要也不是原文。新闻真假或关键结论只有搜索模型生成的摘要支持、或材料相互冲突时，读取最相关来源核对；没有消除的冲突如实说出，不凭旧印象裁定。证据支持时可以纠正用户。
 未知事实不编，缺少依据的名字、关系、数值、日期和工艺细节不补造。没查到不等于不存在，资料列了四项不代表只有四项。回答以实际取回的相关材料为据；拿不准的主观解读可以说“我猜”或“按这个理解”。没有实际工具结果不能说“查过”或“没查到”，不能把提取摘要当原文引用。默认不附长链接；用户要出处或核实时，给一条实际材料里出现的裸网址。"""
 
@@ -26,8 +34,49 @@ ANSWER_INSTRUCTIONS = "\n\n".join((LEGACY_PERSONA, FRAMEWORK_RULES, CORRECTIONS)
 REPLY_CONTRACT = "只回答本次 <request>，上文仅用于理解指代；默认一两句自然口语、纯文本，不写标题列表，不点评无关群友；用户明确要详细再展开。"
 
 
-def prompt_options(settings):
-    """The same composition is used by model calls and configuration previews."""
+def for_tools(template: str, tools: set[str]) -> str:
+    """Bind the stock evidence policy to this run's registered tools, before session lookup."""
+    for name, hint in _TOOL_HINTS.items():
+        if name not in tools:
+            template = template.replace(hint, "")
+    if "read_url" not in tools:
+        template = template.replace("用 web_search；", "用 web_search。")
+    if "grep_group_history" in tools:
+        history = (
+            "本群过往：若回答依赖群内旧事、约定、外号来历或成员经历，且现有材料缺少依据，"
+            "即使没人要求查记录，也先用 grep_group_history 查原话。"
+            "例如“他这次又要跑路吗”先查上次的经过；“我上次买的什么型号”按提问人查购买或到货。"
+            "从语境挑关键词，没找到可换简称或同义词。引用已写明最终日期时直接答，普通闲聊也无需查。"
+        )
+        if "read_group_history" in tools:
+            history += "命中有省略、反讽、指代不清或前后矛盾时，用 read_group_history 核对前后文。"
+        template += "\n" + history
+    return template
+
+
+def configured_tools(settings) -> set[str]:
+    """Global preview. A live run can further narrow this by group, budget and material."""
+    if not settings.answer_tool_loop:
+        return set()
+    tools = set()
+    if settings.web_enabled:
+        if settings.limits.web_searches:
+            tools.add("web_search")
+        if settings.limits.web_reads:
+            tools.add("read_url")
+    if settings.limits.image_reads:
+        tools.add("read_images")
+    if settings.memory.enabled and settings.memory.searches:
+        tools.add("search_group_memory")
+    if settings.archive.enabled and settings.archive.searches:
+        tools.add("grep_group_history")
+        if settings.archive.reads:
+            tools.add("read_group_history")
+    return tools
+
+
+def prompt_options(settings, *, preview=False):
+    """Preview configured tools, or keep the unbound template for runtime and hashing."""
     from .live_agent import DECISION_INSTRUCTIONS, TOOL_DECISION_INSTRUCTIONS
 
     text = dict(settings.prompts)
@@ -38,6 +87,8 @@ def prompt_options(settings):
             text.get("evidence", CORRECTIONS),
         )
     )
+    if preview:
+        text["answer"] = for_tools(text["answer"], configured_tools(settings))
     text.setdefault(
         "reply_contract",
         REPLY_CONTRACT

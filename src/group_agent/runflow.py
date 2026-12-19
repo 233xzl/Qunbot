@@ -33,7 +33,7 @@ import inspect
 from typing import Any
 
 from .cards import message_cards
-from .context_strategies import EXPLAINERS, STRATEGIES
+from .context_strategies import DYNAMIC_MESSAGES, EXPLAINERS, STRATEGIES
 from .contracts import Message
 from .outbox import OutboundRecord, SendRateLimiter
 from .policy import (
@@ -383,17 +383,26 @@ class RunFlow:
         for h, ev in self.history_events(m, seq):  # same bot+group, visible, before boundary
             if ev is None or h.user_id in blocked or is_expired(ev.get("time"), now_p, self.limits):
                 continue
+            if event.get("time") and (ev.get("time") or 0) > event["time"]:
+                continue
             visible.append(ev)
+        cap = self.limits.degraded_context_messages if degraded else self.limits.context_messages
         explainer = EXPLAINERS.get(self.strategy_name)
         picks: list = []
         if explainer is not None:
-            picks = explainer(visible + [event], m.message_id, **self.explain_options(m))
+            options = self.explain_options(m)
+            trace._pending_at_selection = options.get("pending_ids", frozenset())
+            picks = explainer(
+                visible + [event],
+                m.message_id,
+                max_messages=min(cap, DYNAMIC_MESSAGES),
+                **options,
+            )
             chosen = [p.message_id for p in picks]
             reasons = {p.message_id: f"{p.relation}/{p.method}" for p in picks}
         else:
             chosen, reasons = self.strategy(visible + [event], m.message_id), {}
-        cap = self.limits.degraded_context_messages if degraded else self.limits.context_messages
-        trace.context_ids = chosen[-cap:]
+        trace.context_ids = chosen if explainer is not None else chosen[-cap:]
         trace.context_reasons = {cid: reasons[cid] for cid in trace.context_ids if cid in reasons}
         urged = next((p.message_id for p in picks if p.relation == "urges"), None)
         if urged is not None:

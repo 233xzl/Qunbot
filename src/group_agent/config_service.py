@@ -1,7 +1,7 @@
 """Versioned configuration shared by the CLI and future management UI."""
 
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, fields, replace
 import hashlib
 import json
@@ -9,6 +9,7 @@ import math
 import re
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 from types import MappingProxyType
 import uuid
@@ -305,6 +306,70 @@ class ConfigBundle:
     legacy_digests: frozenset[str] = frozenset()
 
 
+def _memory_has_rows(path: Path) -> bool:
+    """Only a missing file or a known empty memory schema is safe to leave behind."""
+    try:
+        path.stat()
+    except FileNotFoundError:
+        if path.with_name(path.name + "-wal").exists():
+            raise ConfigError("memory.db_path: 缺少主库文件，请核验遗留的 WAL 和备份")
+        return False
+    tables = {"group_profiles", "member_profiles", "memory_facts", "extraction_state"}
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        return bool(names - tables - {"sqlite_sequence"}) or any(
+            db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in tables & names
+        )
+
+
+def _instance_memory(path: Path, original: Path) -> Path:
+    """Repair implicit paths in old snapshots without modifying any version or database."""
+    revision = path.parent
+    if (
+        path.name == "settings.toml"
+        and revision.parent.name == "versions"
+        and re.fullmatch("[0-9a-f]{32}", revision.name)
+    ):
+        store = revision.parent.parent
+    elif path.name == "draft.toml" and revision.name == "config-history":
+        store = revision
+    else:
+        return original
+    relative = MemorySpec().db_path
+    target = store.parent / relative
+    versions = store / "versions"
+    # v0 used ../data relative to a snapshot. An earlier revision may have been
+    # the last to collect memory even when the currently selected one is empty.
+    candidates = {original, versions / relative}
+    if store.name == "config-history":
+        candidates.add(store / relative)
+    try:
+        if versions.is_dir():
+            candidates.update(
+                folder / relative
+                for folder in versions.iterdir()
+                if re.fullmatch("[0-9a-f]{32}", folder.name)
+            )
+        sources = []
+        for candidate in sorted(candidates - {target}):
+            if _memory_has_rows(candidate):
+                label = (
+                    candidate.relative_to(store) if candidate.is_relative_to(store) else "原默认库"
+                )
+                sources.append(str(label))
+        # Check for an unreadable target or an orphaned WAL before allowing a new DB.
+        _memory_has_rows(target)
+        if sources:
+            state = "已存在" if target.exists() else "待创建"
+            raise ConfigError(
+                f"memory.db_path: 旧库有数据 {', '.join(sources)}，目标库{state} <实例>/{relative.as_posix()}。"
+                "请停机备份各库，核对并迁移数据后移走旧库。"
+            )
+    except (OSError, sqlite3.Error):
+        raise ConfigError("memory.db_path: 无法核验旧库或目标库，请检查版本目录和实例记忆库") from None
+    return target
+
+
 def load_bundle(path: Path, overrides=None) -> ConfigBundle:
     path = Path(path).resolve()
     service = None
@@ -428,17 +493,31 @@ def build_bundle(data: dict, path: Path, overrides=None) -> ConfigBundle:
             effective_data["runtime"].pop(key)
     # Retired settings were part of the effective values of older revisions.
     effective_data["owner_command_send"] = data.get("serve", {}).get("owner_command_send", False)
-    digest = hashlib.sha256(
-        json.dumps(
-            {
-                "data": data,
-                "effective": effective_data,
-                "prompts": dict(prompt_options(settings)),
-                "search_prompt": texts.get("search", SEARCH_PROMPT),
-            },
-            sort_keys=True,
-        ).encode()
-    ).hexdigest()
+
+    def config_digest(effective, prompts):
+        return hashlib.sha256(
+            json.dumps(
+                {
+                    "data": data,
+                    "effective": effective,
+                    "prompts": prompts,
+                    "search_prompt": texts.get("search", SEARCH_PROMPT),
+                },
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
+
+    prompts = dict(prompt_options(settings))
+    digest = config_digest(effective_data, prompts)
+    # Older snapshots used 8k/12k and carried two turns. Only recompute those
+    # values for integrity verification. Explicit values still take precedence.
+    old_defaults = SessionSpec(max_tokens=8000, hard_max_tokens=12000, carry_turns=2)
+    old_session = parse_session(data.get("session", {}), "session", old_defaults)
+    old_effective = effective_data.copy()
+    if old_session == old_defaults:
+        old_effective.pop("session", None)
+    else:
+        old_effective["session"] = plain(old_session)
     v040_prompts = dict(settings.prompts)
     v040_fw = FRAMEWORK_RULES.replace("、<memory>", "")
     v040_corr = CORRECTIONS.replace(
@@ -464,17 +543,9 @@ def build_bundle(data: dict, path: Path, overrides=None) -> ConfigBundle:
         "tool_decision",
         v040_prompts["decision"] + TOOL_DECISION_INSTRUCTIONS[len(DECISION_INSTRUCTIONS) :],
     )
-    v040_digest = hashlib.sha256(
-        json.dumps(
-            {
-                "data": data,
-                "effective": effective_data,
-                "prompts": v040_prompts,
-                "search_prompt": texts.get("search", SEARCH_PROMPT),
-            },
-            sort_keys=True,
-        ).encode()
-    ).hexdigest()
+    legacy_digests = {config_digest(old_effective, v040_prompts)}
+    if old_effective != effective_data:
+        legacy_digests.add(config_digest(old_effective, prompts))
     sources = {
         k: "cli" if k in (overrides or {}) else "file" for k in supplied | set(overrides or {})
     }
@@ -501,9 +572,14 @@ def build_bundle(data: dict, path: Path, overrides=None) -> ConfigBundle:
             models={n: v for n, v in settings.models.items() if n not in retired},
             credential_refs=data.get("credentials", {}),
         )
+    # Keep published digests bound to the original settings. Publishing the repaired
+    # bundle materializes its stable absolute path and includes it in the new digest.
+    if "memory.db_path" not in sources:
+        db_path = _instance_memory(path, settings.memory.db_path)
+        settings = replace(settings, memory=replace(settings.memory, db_path=db_path))
     settings = replace(settings, revision=digest, sources=sources)
     return ConfigBundle(
-        freeze(data), settings, digest, path, tuple(sorted(retired)), frozenset({v040_digest})
+        freeze(data), settings, digest, path, tuple(sorted(retired)), frozenset(legacy_digests)
     )
 
 

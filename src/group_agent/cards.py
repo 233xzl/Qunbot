@@ -151,6 +151,38 @@ def _parse_xml_card(raw: Any) -> dict | None:
     return out
 
 
+def forward_card(segment: dict) -> dict | None:
+    """Only the two recognized merged-chat envelopes may identify a resource."""
+    raw = (segment.get("data") or {}).get("data")
+    if not isinstance(raw, str) or not raw or len(raw) > _XML_MAX_BYTES:
+        return None
+    if segment.get("type") == "json":
+        try:
+            card = json.loads(raw)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(card, dict) or card.get("app") != "com.tencent.multimsg":
+            return None
+        meta = card.get("meta")
+        detail = meta.get("detail") if isinstance(meta, dict) else None
+        if not isinstance(detail, dict):
+            return None
+        news = detail.get("news")
+        previews = [
+            str(item["text"])[:100] for item in news[:3]
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        ] if isinstance(news, list) else []
+        return {"id": detail.get("resid"), "preview": " / ".join(previews)}
+    if segment.get("type") == "xml" and not _XML_FORBIDDEN.search(raw):
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError:
+            return None
+        if root.get("serviceID") == "35":
+            return {"id": root.get("m_resid"), "preview": (root.get("brief") or "")[:300]}
+    return None
+
+
 def parse_card(segment: Any) -> dict | None:
     """Return card material, or None when the segment is not a readable card."""
     if not isinstance(segment, dict):

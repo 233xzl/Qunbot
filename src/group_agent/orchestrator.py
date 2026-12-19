@@ -175,6 +175,8 @@ def _compact_record(record: dict) -> dict:
                 "cost_cny",
                 "error_causes",
                 "failure_phase",
+                "history_input_bound",
+                "tool_result_bound",
             )
         }
         for c in record.get("calls") or []
@@ -192,7 +194,7 @@ def _compact_record(record: dict) -> dict:
         keep["material"] = {
             k: v
             for k, v in record["material"].items()
-            if k not in ("image_labels", "image_catalog", "anchor_id")
+            if k not in ("image_labels", "image_catalog", "anchor_id", "speaker_labels")
         }
     return keep
 
@@ -352,6 +354,9 @@ class Orchestrator(RunFlow):
                     owner_id=snap.owner_id,
                     blocked_users=snap.blocked_users,
                     blocked_groups=snap.blocked_groups,
+                    collection=replace(
+                        self._base_settings.collection, disabled_groups=snap.collection_off_groups
+                    ),
                 ),
             )
         return self._settings_cache[1]
@@ -542,6 +547,9 @@ class Orchestrator(RunFlow):
 
     def on_recall(self, group_id: str, message_id: str) -> int:
         """The request message was recalled: cancel its run (RUN-05)."""
+        session = self.sessions.sessions.get((self.settings.bot_id, group_id))
+        if session and message_id in session.answer_ids:
+            self.sessions.drop(self.settings.bot_id, group_id)
         cancelled = 0
         for run_id, (_, m) in list(self.active.items()):
             if m.group_id == group_id and m.message_id == message_id:
@@ -696,10 +704,8 @@ class Orchestrator(RunFlow):
         """The run's history tools (`archive.HistoryTools`), or None when the group's
         archive is off. Bound to the run's group and to messages before the request."""
         spec = self._base_settings.archive_for_group(trace.group_id)
-        if not spec.enabled or not (spec.searches or spec.reads):
-            return None
         snap = self.access.snapshot
-        if trace.group_id in snap.blocked_groups or trace.group_id in snap.collection_off_groups:
+        if not self._can_search(snap.bot_id, trace.group_id):
             return None
         found = self.store.lookup(snap.bot_id, trace.group_id, trace.message_id) or {}
         before = found.get("platform_time") or found.get("received_at") or self.clock()
@@ -715,7 +721,21 @@ class Orchestrator(RunFlow):
             lambda: self.access.snapshot.blocked_users,
             searches=spec.searches,
             reads=spec.reads,
+            allowed=lambda: self._can_search(snap.bot_id, trace.group_id),
+            cutoff=lambda: self._archive_cutoff(trace.group_id),
         )
+
+    def _can_search(self, bot_id, group_id):
+        snap = self.access.snapshot
+        spec = self._base_settings.archive_for_group(group_id)
+        return (
+            snap.bot_id == bot_id and spec.enabled and spec.searches > 0
+            and group_id not in snap.blocked_groups
+            and group_id not in snap.collection_off_groups
+        )
+
+    def _archive_cutoff(self, group_id):
+        return int(self.clock() - self.archive_retention(group_id) * 86400)
 
     def archive_retention(self, group_id: str) -> int:
         return self._base_settings.archive_for_group(group_id).retention_days
@@ -727,12 +747,25 @@ class Orchestrator(RunFlow):
             return None
         return self._base_settings.session_for_group(trace.group_id)
 
-    def session_valid(self, session) -> bool:
+    def session_valid(self, session, before=None) -> bool:
         """A session stays usable while none of its messages was recalled or removed and
         none of its authors is blocked now."""
         snap = self.access.snapshot
         if session.users & snap.blocked_users:
             return False
+        if session.archive_refs or session.archive_carry:
+            from .archive import sources_visible
+
+            if not self._can_search(snap.bot_id, session.group_id):
+                return False
+            # Bound validation work even across repeated compactions.
+            sources = session.archive_carry.union(session.archive_refs.values())
+            if len(sources) > 512 or not sources_visible(
+                self.store.con, snap.bot_id, session.group_id, sources,
+                self.clock() if before is None else before,
+                self._archive_cutoff(session.group_id), snap.blocked_users,
+            ):
+                return False
         return not self.store.revoked_among(snap.bot_id, session.group_id, session.known)
 
     def session_events(self, trace: RunTrace, m: Message, seq: int, since, limit: int) -> list:
@@ -741,14 +774,17 @@ class Orchestrator(RunFlow):
         blocked authors are left out."""
         if limit <= 0 or since is None:
             return []
-        pending = {
-            other.message_id
-            for run_id, (_, other) in self.active.items()
-            if run_id != trace.run_id and other.group_id == m.group_id
-        }
-        blocked = self.access.snapshot.blocked_users
+        pending = self._pending_ids(m) | getattr(trace, "_pending_at_selection", frozenset())
+        snap = self.access.snapshot
+        if m.group_id in snap.collection_off_groups or m.group_id in snap.blocked_groups:
+            return []
+        blocked = snap.blocked_users
+        anchor = self.store.message_row(seq)
+        boundary = anchor["platform_time"] if anchor else None
         out = []
         for row in self.store.history_window(m, seq, since, limit):
+            if boundary and (row["platform_time"] or 0) > boundary:
+                continue
             if row["message_id"] in pending or row["user_id"] in blocked:
                 continue
             if is_expired(row["platform_time"], self.platform_now(), self.limits):
@@ -867,9 +903,31 @@ class Orchestrator(RunFlow):
             out.append((_message(r), event))
         return out
 
+    def _pending_ids(self, m: Message) -> frozenset[str]:
+        return frozenset(
+            other.message_id
+            for run_id, (_, other) in self.active.items()
+            if run_id not in self._captures
+            and other.group_id == m.group_id
+            and other.message_id != m.message_id
+        )
+
     def explain_options(self, m: Message) -> dict:
         answers = self.store.answer_map(m.bot_id, m.group_id)
-        return {"answers": answers} if answers else {}
+        options = {"answers": answers, "pending_ids": self._pending_ids(m)}
+        # Before an answer echo arrives, identify its committed request from
+        # session history. Never synthesize a bot row.
+        session = self.sessions.sessions.get((m.bot_id, m.group_id))
+        if (
+            session
+            and session.turns
+            and self._base_settings.session_for_group(m.group_id).enabled
+            and m.group_id not in self.access.snapshot.collection_off_groups
+            and self.session_valid(session)
+        ):
+            turn = session.turns[-1]
+            options["last_reply"] = (str(turn.request["message_id"]), turn.answer_time)
+        return options
 
     def earlier_request_status(self, trace: RunTrace, m: Message, message_id: str) -> str:
         """Nudge: the earlier request's run state from the store (every mark is persisted);
@@ -965,8 +1023,13 @@ class Orchestrator(RunFlow):
             (m.group_id, m.message_id),
             {"message_id": m.message_id, "user_id": m.user_id, "message": []},
         )
-        if self.forward_fetch:
+        if any(
+            part.get("type") in {"forward", "json", "xml"}
+            for event in events.values() for part in event["message"]
+        ):
             from .forward_material import ForwardMaterial
+
+            cfg = getattr(self.agent, "config", None)
 
             forward = ForwardMaterial(
                 self.forward_fetch,
@@ -974,7 +1037,8 @@ class Orchestrator(RunFlow):
                 self.now()
                 + min(10, max(0, self.remaining(trace) - self.limits.finish_reserve_seconds)),
                 self.access.snapshot.blocked_users,
-                getattr(getattr(self.agent, "config", None), "max_images", 4),
+                getattr(cfg, "max_images", 4),
+                paging=trace.cost_mode == "normal" and getattr(cfg, "answer_tools", False),
             )
             for (_, mid), event in events.items():
                 reason = trace.context_reasons.get(mid, "")
@@ -983,9 +1047,11 @@ class Orchestrator(RunFlow):
                     and reason
                     and not reason.startswith("recent_chat/")
                 )
-                if relevant and any(s.get("type") == "forward" for s in event["message"]):
+                if relevant:
                     await forward.expand(event)
-            if forward.seen or forward.gaps:
+            if forward.pages:
+                trace._forward_pages = forward
+            if forward.stats or forward.gaps:
                 trace.forward_summary = {**forward.stats, "gaps": dict(forward.gaps)}
                 trace.material_gaps.extend(f"forward_{reason}" for reason in forward.gaps)
                 visible = {r["message_id"] for r in rows()}
@@ -997,6 +1063,16 @@ class Orchestrator(RunFlow):
         trace._material_events = events
         if self.store.pending_media(r["seq"] for r in rows()):
             self.counts["prepare_timeouts"] += 1
+
+    def forward_visible(self, trace, mid, authors):
+        """Recheck the original message and the nested authors before a cached read."""
+        snap = self.access.snapshot
+        if (trace.group_id in snap.collection_off_groups or trace.group_id in snap.blocked_groups
+                or authors & snap.blocked_users):
+            return False
+        row = self.store.lookup(snap.bot_id, trace.group_id, mid)
+        return bool(row and not row["revoked"] and row["user_id"] not in snap.blocked_users
+                    and not is_expired(row["platform_time"], self.platform_now(), self.limits))
 
     # -- run hooks -----------------------------------------------------------------
     def teach(self, trace: RunTrace, m: Message, command) -> str:

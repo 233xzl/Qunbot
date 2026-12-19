@@ -126,20 +126,21 @@ def test_case_b_long_followup_gets_answer_question_and_followup():
 
 
 def test_old_answer_needs_a_real_link():
-    # 10 minutes after the answer a self-contained request must not pull the old exchange.
+    # At ten minutes a self-contained request can see background, not a linked exchange.
     events = [
         req("q1", "u_1", 0, "列举最强5大轮椅"),
         answer("a1", 40, "q1", "第一名是永动时停银枝"),
         req("q", "u_1", 650, "帮我写一首关于春天的诗"),
     ]
-    assert picks(events) == {}
+    assert picks(events, rules=BOT_ONLY) == {}
+    assert {r for r, _ in picks(events).values()} == {"recent_chat"}
     # A short text pulls it only within the 300 s window...
     assert "a1" in picks([*events[:2], req("q", "u_1", 250, "好的")], rules=BOT_ONLY)
-    assert picks([*events[:2], req("q", "u_1", 650, "好的")]) == {}
+    assert picks([*events[:2], req("q", "u_1", 650, "好的")], rules=BOT_ONLY) == {}
     # ... follow-up wording still links an old answer ...
     assert "a1" in picks([*events[:2], req("q", "u_1", 650, "为啥")], rules=BOT_ONLY)
     # ... a bare 这 is not a strong back-reference for an old answer, 这个 is ...
-    assert picks([*events[:2], req("q", "u_1", 650, "这游戏怎么下载安装")]) == {}
+    assert picks([*events[:2], req("q", "u_1", 650, "这游戏怎么下载安装")], rules=BOT_ONLY) == {}
     assert "a1" in picks(
         [*events[:2], req("q", "u_1", 650, "这个游戏怎么下载安装")], rules=BOT_ONLY
     )
@@ -148,7 +149,7 @@ def test_old_answer_needs_a_real_link():
     assert "a1" in picks(shared, rules=BOT_ONLY)
     # Beyond continue_seconds nothing is picked even with a back-reference.
     gone = [*events[:2], req("q", "u_1", 1000, "你从哪里知道的")]
-    assert picks(gone) == {}
+    assert picks(gone, rules=BOT_ONLY) == {}
 
 
 def test_asker_followup_skips_answered_branches_and_inflight_runs():
@@ -248,8 +249,8 @@ def test_quote_context_is_first_hop_only_and_skips_inflight_requests():
 
 def test_recent_chat_window_cap_priority_and_exclusions():
     events = [
-        say("old", "u_2", 100, "超出窗口"),
-        *[say(f"r{i}", "u_2", 150 + i * 5, f"近期{i}") for i in range(10)],
+        say("old", "u_2", -1800, "超出窗口"),
+        *[say(f"r{i}", "u_2", 150 + i * 2, f"近期{i}") for i in range(25)],
         answer("rb", 205, "r3", "机器人的话"),
         req("busy", "u_3", 215, "别人刚发的请求"),
         req("done", "u_3", 120, "别人已回答的请求"),
@@ -258,7 +259,7 @@ def test_recent_chat_window_cap_priority_and_exclusions():
     ]
     got = picks(events)
     recent = [m for m, (r, _) in got.items() if r == "recent_chat"]
-    assert len(recent) == 8  # recent_max
+    assert len(recent) == 20  # recent_max
     assert "old" not in got and "busy" not in got  # outside window / in flight
     assert "rb" in recent  # bot messages are included
     assert "r0" not in recent and "r9" in recent  # the most recent ones are kept
@@ -293,7 +294,9 @@ def test_material_labels_recent_chat_quote_neighbours_and_urged_request(tmp_path
     out, _, stats, _ = render_material(prior, anchor, "u_bot", tmp_path, reasons=reasons)
     material = out.split("</material>")[0]
     assert "［被引用消息 #" in material and "的前文］" in material and "的后文］" in material
-    assert stats["recent_chat"] == 0 and RECENT_CHAT_HEADING not in material
+    assert stats["recent_chat"] == 2
+    assert "后文三" in material.split(RECENT_CHAT_HEADING)[1]
+    assert "后文二" in material.split(RECENT_CHAT_HEADING)[0]
 
     events = [say("r1", "u_2", 150, "路过的话"), req("a", "u_1", 190, "崩铁17326是什么意思")]
     events.append(req("q", "u_1", 210, "回答我"))

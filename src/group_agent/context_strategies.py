@@ -179,6 +179,7 @@ RELATION_PRIORITY = {
     "answers": 1,
     "quote_context": 1.5,
     "continues": 2,
+    "group_continues": 2,
     "refers_to": 3,
     "asker_recent": 4,
     "author_burst": 5,
@@ -189,6 +190,7 @@ RELATION_PRIORITY = {
 DEFAULT_RULES = frozenset(
     {
         "continues",
+        "group_continues",
         "refers_to",
         "author_burst",
         "same_topic",
@@ -255,6 +257,33 @@ def is_nudge_text(text: str) -> bool:
     return len(clean) <= NUDGE_MAX_CHARS and NUDGE_PHRASE.fullmatch(clean) is not None
 
 
+DYNAMIC_MESSAGES = 40
+GROUP_CUE = re.compile(
+    r"^(?:那.{0,6}呢[?？]?$|那个|那款|所以|然后|还有|接着|再说|继续|展开|具体|为啥|为什么|刚才|你说|上面|它|他呢|她呢|这个|这款)"
+)
+TOPIC_CHANGE = re.compile(r"^(?:另外|换个|换话题|说回|顺便|再问|跑题|题外|不说|先不|无关)")
+ENTITY = re.compile(r"[a-z][a-z0-9._+-]{2,}|[0-9]{3,}[a-z]*", re.I)
+
+
+def _group_link(text: str, exchange: str, interrupted: bool) -> str | None:
+    """Offer a candidate; a bare pointer cannot resolve competing conversations."""
+    if not text or TOPIC_CHANGE.search(text) or "://" in text or is_nudge_text(text):
+        return None
+    words = set(ENTITY.findall(text.casefold()))
+    shared = words.intersection(ENTITY.findall(exchange.casefold()))
+    if words and not shared:
+        return None
+    subject = re.sub(
+        r"(?:怎么样|好不好|怎么说|值不值|是什么|怎么办|为什么|什么意思|呢)[？?]?$", "", text
+    )
+    overlap = len(_bigrams(subject) & _bigrams(exchange))
+    if shared or overlap >= 2:
+        return "shared_terms"
+    if not interrupted and not words and len(text) <= 16 and GROUP_CUE.search(text):
+        return "followup_cue"
+    return None
+
+
 def explain_c(
     events: list[dict],
     anchor_id: str,
@@ -272,15 +301,20 @@ def explain_c(
     topic_overlap: float = 0.5,
     topic_min_shared: int = 4,
     topic_cap: int = 2,
-    max_messages: int = 24,
-    max_tokens: int = 8000,
+    max_messages: int = DYNAMIC_MESSAGES,
+    max_tokens: int | None = None,
+    pending_ids: frozenset[str] = frozenset(),
+    last_reply: tuple[str, float] | None = None,
+    group_seconds: float = 180,
     continue_link: bool = True,
     continue_short_chars: int = 3,
     continue_min_shared: int = 2,
     asker_pending: bool = True,
     pending_seconds: float = 120,
-    recent_seconds: float = 180,
-    recent_max: int = 8,
+    recent_seconds: float = 900,
+    recent_max: int = 20,
+    sparse_seconds: float = 1800,
+    sparse_min: int = 8,
     quote_short_chars: int = 10,
     quote_window_seconds: float = 120,
     quote_before: int = 3,
@@ -293,7 +327,7 @@ def explain_c(
     `answers` maps a bot message id to the question it answered (RUN-08 send mapping);
     without it, a bot message's own quote of the question is used. `rules` limits the
     implicit rules for ablation: any of `DEFAULT_RULES` (`continues`, `refers_to`,
-    `author_burst`, `same_topic`, `asker_filter`, `recent_chat`, `quote_context`, `urges`;
+    `group_continues`, `author_burst`, `same_topic`, `asker_filter`, `recent_chat`, `quote_context`, `urges`;
     None = all).
 
     "In flight" below means an @bot request that has no answer yet and is at most
@@ -350,14 +384,24 @@ def explain_c(
        `recent_seconds` before the anchor that are not picked yet, bot messages included,
        lowest priority. In-flight @bot requests (anyone's, including the asker's) are left
        out: they are separate requests with their own runs, and showing them could make the
-       model answer them. The material renders this slice under its own heading.
-    The result is cut to `max_messages` and `max_tokens` by dropping the lowest-priority,
-    then oldest, picks.
+       model answer them. When fewer than sparse_min are available, extend the window
+       to sparse_seconds. The material renders this slice under its own heading.
+    group_continues pairs a recent answer to another member with the original request.
+    The live renderer budgets the merged turn. Offline callers can additionally set
+    max_tokens for the legacy per-event estimate.
     """
     enabled = rules if rules is not None else DEFAULT_RULES
     prior, anchor = _split(events, anchor_id)
     if anchor is None:
         return []
+    # A nudge must still identify the asker's active request so runflow can merge it.
+    nudge = is_nudge_text(_text(anchor)) and not _reply_target(anchor) and not _has_media(anchor)
+    prior = [
+        e
+        for e in prior
+        if str(e.get("message_id")) not in pending_ids
+        or (nudge and e.get("user_id") == anchor.get("user_id"))
+    ]
     by_id = {str(e.get("message_id")): e for e in prior}
     order = {mid: i for i, mid in enumerate(by_id)}
     bot = str(anchor.get("self_id"))
@@ -481,6 +525,53 @@ def explain_c(
                     ancestry(event, mid, "reply_to", "followup_chain")
                     continued = True
                 break
+    if (
+        "group_continues" in enabled
+        and not continued
+        and not urged
+        and quoted is None
+        and not own_media
+        and not nudge
+    ):
+        # A newer exchange, a change of subject, or unrelated intervening turns
+        # rule out a weak cue. A specific matching term can still link an older pair.
+        recent = [e for e in prior if 0 <= t0 - when(e) <= group_seconds]
+        pairs = []
+        for i, answer in enumerate(recent):
+            if str(answer.get("user_id")) != bot:
+                continue
+            mid = str(answer.get("message_id"))
+            question = question_of(mid)
+            if question in by_id and order[question] < order[mid] and readable(by_id[question]):
+                pairs.append((i, mid, question))
+        # The session may have committed a reply that has not been echoed yet.
+        # Use the visible source id, leaving the actual reply in model history.
+        if last_reply and last_reply[0] not in answered:
+            question, sent = last_reply
+            if question in by_id and 0 <= t0 - sent <= group_seconds:
+                i = next((j for j, e in enumerate(recent) if when(e) > sent), len(recent))
+                pairs.append((i - 1, None, question))
+        for i, mid, question in reversed(pairs):
+            source = by_id[question]
+            if str(source.get("user_id")) in (asker, bot):
+                continue
+            exchange = _text(source) + (" " + _text(by_id[mid]) if mid else "")
+            interrupted = len(pairs) > 1 or any(
+                _has_media(e)
+                or _mentions(e, bot)
+                or TOPIC_CHANGE.search(_text(e))
+                or (len(_text(e)) >= 3 and not _bigrams(_text(e)) & _bigrams(exchange))
+                for e in recent[i + 1 :]
+            )
+            method = _group_link(anchor_text, exchange, interrupted)
+            if method:
+                add(mid or question, "group_continues", method, anchor_id)
+                ancestry(
+                    by_id[mid or question], mid or question, "reply_to", "group_followup_chain"
+                )
+                continued = True
+                break
+
     if "continues" in enabled and picks:
         # The asker's own lines that reply into the chain selected so far ("介绍一下..."
         # under an answer), without other branches (answered requests) or in-flight runs.
@@ -608,9 +699,14 @@ def explain_c(
     # 9. recent_chat: a short slice of the group conversation, background only
     if "recent_chat" in enabled and recent_max > 0:
         taken = 0
+        extended = False
         for event in reversed(prior):
-            if taken >= recent_max or when(event) < t0 - recent_seconds:
+            if taken >= recent_max or when(event) < t0 - max(recent_seconds, sparse_seconds):
                 break
+            if not extended and when(event) < t0 - recent_seconds:
+                if taken >= sparse_min:
+                    break
+                extended = True
             mid = str(event.get("message_id"))
             if mid in picks or in_flight(event) or not plain_text(event):
                 continue
@@ -619,15 +715,19 @@ def explain_c(
 
     # Budget: keep high-priority, then recent, picks.
     ranked = sorted(
-        picks.values(), key=lambda p: (RELATION_PRIORITY[p.relation], -order[p.message_id])
+        picks.values(),
+        key=lambda p: (p.message_id != quoted, RELATION_PRIORITY[p.relation], -order[p.message_id]),
     )
     kept, tokens = [], 0
     for pick in ranked:
-        cost = estimate_tokens(by_id[pick.message_id])
-        if len(kept) >= max_messages or tokens + cost > max_tokens:
-            continue
+        if len(kept) >= max_messages:
+            break
+        if max_tokens is not None:
+            cost = estimate_tokens(by_id[pick.message_id])
+            if tokens + cost > max_tokens:
+                continue
+            tokens += cost
         kept.append(pick)
-        tokens += cost
     return sorted(kept, key=lambda p: order[p.message_id])
 
 
