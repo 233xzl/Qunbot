@@ -455,6 +455,7 @@ def render_material(
     *,
     allow_image_tool: bool = False,
     catalog_out: dict[str, dict[str, Any]] | None = None,
+    speakers_out: dict[str, str] | None = None,
     message_limit: int = DYNAMIC_MESSAGES,
 ) -> tuple[str, list[tuple[str, Path | bytes]], dict, dict[str, str]]:
     """Render prior messages (in order) and the anchor as prompt material.
@@ -852,11 +853,17 @@ def render_material(
             session,
             allow_image_tool=allow_image_tool,
             catalog_out=catalog_out,
+            speakers_out=speakers_out,
             message_limit=message_limit,
         )
         result[2]["budget"]["dropped"] += len(sizes) - len(allocation)
         return result
 
+    if speakers_out is not None:
+        for ev in ordered:
+            uid = str(ev.get("user_id") or "")
+            if uid and uid != bot_id and not ev.get("_carried_answer"):
+                speakers_out[uid] = labels[uid]
     main_lines, recent_lines, carried_lines, urged_index = [], [], [], None
     earlier_refs: list[str] = []
     question = body(anchor, query=True)
@@ -1055,6 +1062,7 @@ def _load_image(path: Path | bytes, max_side: int) -> tuple[ImagePart, bool]:
 
 @dataclass
 class RunState:
+    member_updated: bool = False
     material: Material | None = None
     decision: RouteDecision | None = None
     kb_hits: list = field(default_factory=list)
@@ -1319,6 +1327,7 @@ class LiveAgent:
         )
         state.prior_events = prior
         catalog: dict[str, dict[str, Any]] = {}
+        speakers: dict[str, str] = {}
         text, attach, stats, bodies = render_material(
             prior,
             anchor,
@@ -1329,6 +1338,7 @@ class LiveAgent:
             getattr(trace, "context_reasons", None),
             allow_image_tool=self._allow_image_tool(trace),
             catalog_out=catalog,
+            speakers_out=speakers,
             message_limit=getattr(
                 getattr(replay, "limits", None), "context_messages", DYNAMIC_MESSAGES
             ),
@@ -1345,6 +1355,7 @@ class LiveAgent:
             stats,
             bodies["anchor"],
             bodies["quoted"],
+            labels=speakers,
             image_labels=image_labels,
             image_catalog=catalog,
         )
@@ -1407,6 +1418,7 @@ class LiveAgent:
                 prior.extend(reversed(additions))
             prior.sort(key=lambda e: e.get("time") or 0)
         catalog: dict[str, dict[str, Any]] = {}
+        speakers: dict[str, str] = {}
         text, attach, stats, bodies = render_material(
             prior,
             anchor,
@@ -1418,6 +1430,7 @@ class LiveAgent:
             session=view,
             allow_image_tool=self._allow_image_tool(trace),
             catalog_out=catalog,
+            speakers_out=speakers,
             message_limit=getattr(
                 getattr(replay, "limits", None), "context_messages", DYNAMIC_MESSAGES
             ),
@@ -1434,6 +1447,7 @@ class LiveAgent:
             stats,
             bodies["anchor"],
             bodies["quoted"],
+            labels=speakers,
             image_labels=image_labels,
             image_catalog=catalog,
         )
@@ -2077,6 +2091,7 @@ class LiveAgent:
         *,
         collecting: bool,
         memory_enabled: bool,
+        memory_key: str,
         history,
     ):
         """The group session this run continues (`session.py`), or None: sessions off for
@@ -2091,6 +2106,14 @@ class LiveAgent:
         from .session import session_key
 
         def valid(session):
+            if memory_enabled and session.memory_reads:
+                from .memory import memory_reads_valid
+
+                if not memory_reads_valid(
+                    self.config.memory, trace.group_id, session.memory_reads,
+                    host.settings.blocked_users,
+                ):
+                    return False
             if history is not None:
                 return host.session_valid(session, before=history.before)
             return getattr(host, "session_valid", lambda _: True)(session)
@@ -2105,7 +2128,7 @@ class LiveAgent:
                 [name for name in tools if name != "read_forward"],
                 collecting=collecting,
                 memory_enabled=memory_enabled,
-            ),
+            ) + memory_key,
             spec,
             host.platform_now(),
             valid,
@@ -2242,40 +2265,67 @@ class LiveAgent:
         memory_tools = None
         memory_text = ""
         mem_rev = 0
-        mem_participants: list[str] = []
-        mem_render_fn = None
+        brief = None
+        brief_reader = None
         if mem_on:
-            from .memory import (
-                MEMORY_INTRO,
-                MemoryTools,
-                memory_tool_functions,
-                render_memory_section,
-            )
+            from .memory import MEMORY_INTRO, MemoryTools, render_memory_section
 
-            mem_render_fn = (MEMORY_INTRO, render_memory_section)
-            bot_uid = str(getattr(settings_obj, "bot_id", ""))
-            mem_participants = [
-                u
-                for u in dict.fromkeys([str(trace.user_id), *(material.labels or ())])
-                if u and u != bot_uid
-            ]
+            if settings_obj is not None and getattr(self.replay, "store", None) is not None:
+                from .group_review import GroupReview
+                from .memory_evidence import ArchiveEvidence
+
+                review = GroupReview(mem_store, ArchiveEvidence(
+                    self.replay.store.con, lambda: self.replay.settings, trace.group_id,
+                ))
+
+                def read_brief():
+                    return review.active(self.replay.platform_now())
+
+                brief = read_brief()
+                if brief:
+                    brief_reader = read_brief
             mem_body, mem_rev = render_memory_section(
                 mem_store,
                 trace.group_id,
-                participant_ids=mem_participants,
-                query_text=material.anchor_text or "",
+                participant_ids=(),
+                query_text="",
                 blocked_users=blocked_users,
-                include_group_profile=True,
+                summary_only=True,
+                brief=brief,
             )
             if mem_body:
                 memory_text = section("memory", mem_body, intro=MEMORY_INTRO)
                 state.record["memory"] = {"injected": True, "revision": mem_rev}
             if cfg.answer_tools and trace.cost_mode == "normal" and mem_searches > 0:
+                def memory_policy():
+                    current = getattr(self.replay, "settings", None)
+                    if current is None:
+                        return blocked_users
+                    spec = current.memory_for_group(trace.group_id)
+                    if (
+                        current.bot_id != settings_obj.bot_id
+                        or trace.group_id in current.blocked_groups
+                        or trace.group_id in current.collection.disabled_groups
+                        or (cfg.memory_enabled is None and not spec.enabled)
+                        or not spec.searches
+                    ):
+                        return None
+                    return current.blocked_users
+
+                check_update = getattr(self.replay, "can_update_member", None)
+                allow_update = (
+                    check_update is not None and not state.member_updated
+                    and message.text.strip() and check_update(trace, message, seq)
+                )
                 memory_tools = MemoryTools(
                     mem_store,
                     trace.group_id,
                     blocked_users=blocked_users,
                     searches=mem_searches,
+                    brief_reader=brief_reader,
+                    policy=memory_policy,
+                    request=message if allow_update else None,
+                    can_update=(lambda: check_update(trace, message, seq)) if allow_update else None,
                 )
 
         def _build_extra(mem_sec: str) -> str:
@@ -2601,6 +2651,7 @@ class LiveAgent:
         else:
             view = self._session_view(
                 trace, instructions, tool_names, collecting=collecting, memory_enabled=mem_on,
+                memory_key=f":{'brief' if brief else 'legacy'}:{mem_rev}",
                 history=history,
             )
             primary_parts, session_kw = parts, {}
@@ -2630,20 +2681,10 @@ class LiveAgent:
                         {tag: "normal" for tag, info in active_catalog.items() if info.get("attached")}
                     )
                     session_extra = extra
-                    if mem_on and mem_render_fn is not None:
+                    if mem_on:
                         view.shown_memory_revision = mem_rev
                         if not view.fresh and mem_rev > 0 and view.memory_revision == mem_rev:
-                            mem_intro, render_mem = mem_render_fn
-                            s_body, _ = render_mem(
-                                mem_store,
-                                trace.group_id,
-                                participant_ids=mem_participants,
-                                query_text=material.anchor_text or "",
-                                blocked_users=blocked_users,
-                                include_group_profile=False,
-                            )
-                            s_mem = section("memory", s_body, intro=mem_intro) if s_body else ""
-                            session_extra = _build_extra(s_mem)
+                            session_extra = _build_extra("")
                     primary_parts = turn.parts(turn.text + session_extra)
                     session_kw = {"message_history": view.history, "session_out": {}}
             runners = [
@@ -2690,17 +2731,30 @@ class LiveAgent:
         ]
         if gemini_skipped:
             state.record["answer_skipped"] = [f"{self.gemini.spec.name}:breaker_open"]
+
+        def attempt_parts(runner):
+            # Session and stateless fallback may assign different labels to the same person.
+            parts = list(runner.parts)
+            if memory_tools is not None:
+                in_session = runner.session_out is not None and view is not None
+                refs = memory_tools.bind(
+                    turn.labels if in_session else material.labels, str(trace.user_id),
+                    previous=view.member_refs if in_session else None,
+                    reads=view.memory_reads if in_session else None,
+                )
+                if refs:
+                    parts.append(section("notes", refs))
+            if state.web is not None and cfg.answer_tools:
+                parts.append(state.web.material())
+            parts.append(cfg.prompt_text.get("reply_contract", REPLY_CONTRACT))
+            return parts
+
         for runner in runners:
             if tools:
                 runner.tools = tools
                 runner.max_requests = 6
                 runner.max_tool_calls = 8
-            original_parts = runner.parts
-            runner.parts_factory = lambda original_parts=original_parts: [
-                *original_parts,
-                *([state.web.material()] if state.web is not None and cfg.answer_tools else []),
-                cfg.prompt_text.get("reply_contract", REPLY_CONTRACT),
-            ]
+            runner.parts_factory = lambda runner=runner: attempt_parts(runner)
         chain = FallbackModel(*runners)
         try:
             text = await chain.run(Context(message, (), seq))
@@ -2729,6 +2783,7 @@ class LiveAgent:
             if history is not None and history.calls:
                 extra_tool_calls.extend(history.calls)
             if memory_tools is not None and memory_tools.calls:
+                state.member_updated |= memory_tools.updated
                 extra_tool_calls.extend(memory_tools.calls)
             if extra_tool_calls:
                 trace.tool_calls += extra_tool_calls

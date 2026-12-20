@@ -1145,6 +1145,25 @@ class Orchestrator(RunFlow):
         if run_tools is not None:
             await run_tools(trace, m, ToolBudget(self.limits))
 
+    def can_update_member(self, trace: RunTrace, message: Message, seq: int) -> bool:
+        """Only a current, original group question can authorize a profile edit."""
+        if trace.run_id in self._captures or self.check(trace) is not None:
+            return False
+        cfg = self.settings
+        row = self.store.message_row(seq)
+        return bool(
+            row
+            and not row["revoked"]
+            and row["source"] == "live"
+            and row["kind"] == "chat"
+            and row["bot_id"] == message.bot_id == cfg.bot_id
+            and row["group_id"] == message.group_id == trace.group_id
+            and row["message_id"] == message.message_id == trace.message_id
+            and row["user_id"] == message.user_id == trace.user_id
+            and cfg.memory_for_group(trace.group_id).enabled
+            and trace.group_id not in cfg.collection.disabled_groups
+        )
+
     def check(self, trace: RunTrace) -> str | None:
         reason = super().check(trace)
         if reason:

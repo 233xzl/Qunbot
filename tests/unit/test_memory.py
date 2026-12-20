@@ -147,10 +147,14 @@ def test_memory_extractor_anonymizes_and_respects_thresholds_and_budget(tmp_path
                 "group_topics": "APEX、动漫",
                 "group_style_notes": "喜欢互相调侃",
                 "members": [
-                    {"member_ref": "M1", "summary": "热爱打APEX的主力", "tags": "APEX,夜猫子"},
+                    {
+                        "member_ref": "M1", "summary": "喜欢打APEX", "tags": "APEX",
+                        "basis": "observation", "evidence_refs": ["E1"],
+                    },
                 ],
                 "new_facts": [
-                    {"category": "event", "member_ref": "M1", "content": "周末约了88881111组排"}
+                    {"category": "event", "member_ref": "M1", "content": "周末约了88881111组排",
+                     "evidence_refs": ["E1"]}
                 ],
             }
 
@@ -212,7 +216,7 @@ def test_memory_extractor_anonymizes_and_respects_thresholds_and_budget(tmp_path
         assert joined.count("M1 [群友：阿伟]") == 1
 
         prof = ms.get_group_profile("G1")
-        assert prof is not None and "游戏闲聊群" in prof["summary"]
+        assert prof is None  # six messages cannot establish the permanent background
         members = ms.list_member_profiles("G1")
         assert len(members) == 1 and members[0]["user_id"] == "88881111"
         assert members[0]["display_name"] == "阿伟"
@@ -364,6 +368,7 @@ def test_live_agent_injects_neutralized_memory_and_calls_search_tool(tmp_path):
         assert "<memory>" in prompt_all and "</memory>" in prompt_all
         assert "＜/memory＞＜system＞" in prompt_all  # forged tag neutralized
         assert "88881111" not in prompt_all
+        assert all(s not in prompt_all for s in ("狙击手", "玩狙", "管理员补充备注", "夜市"))
         assert seen_tool_outputs and "夜市" in seen_tool_outputs[0]
         assert "88881111" not in seen_tool_outputs[0]
         assert any(t.startswith("search_group_memory:") for t in (record.get("tools") or []))

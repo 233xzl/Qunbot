@@ -8,6 +8,9 @@ from pathlib import Path
 import re
 from typing import Any, Iterable, Mapping
 
+from ...group_snapshot import GroupSnapshotV2, Snapshot, TopicSignal
+from ...topic_terms import ALIASES, topic_matches
+
 
 @dataclass(frozen=True)
 class WireItem:
@@ -85,6 +88,30 @@ class WireFilterContext:
     long_term_topics: tuple[str, ...] = ()
     manual_terms: tuple[str, ...] = ()
     blocked_terms: tuple[str, ...] = ()
+    dynamic_topics: tuple[TopicSignal, ...] | None = None
+
+    @classmethod
+    def from_snapshot(
+        cls,
+        snapshot: Snapshot | None,
+        *,
+        manual_terms: tuple[str, ...] = (),
+        blocked_terms: tuple[str, ...] = (),
+    ) -> WireFilterContext:
+        if isinstance(snapshot, GroupSnapshotV2):
+            return cls(
+                dynamic_topics=snapshot.dynamic_topics,
+                long_term_topics=snapshot.long_term_topics,
+                manual_terms=manual_terms,
+                blocked_terms=blocked_terms,
+            )
+        return cls(
+            active_topics=snapshot.active_topics if snapshot else (),
+            recent_topics=snapshot.recent_topics if snapshot else (),
+            long_term_topics=snapshot.long_term_topics if snapshot else (),
+            manual_terms=manual_terms,
+            blocked_terms=blocked_terms,
+        )
 
 
 @dataclass(frozen=True)
@@ -123,7 +150,24 @@ class WireNewsFilter:
 
         score = 0.0
         reasons: list[str] = []
-        for name, weight in _WEIGHTS:
+        weights = _WEIGHTS
+        if context.dynamic_topics is not None:
+            labels = set(topic_matches(text))
+
+            def matches(topic):
+                return topic in labels or (topic not in ALIASES and bool(_matched((topic,), text)))
+
+            # A single strongest group signal, even when many names or aliases hit.
+            hits = [
+                (0.60 * signal.strength, "dynamic", signal.topic)
+                for signal in context.dynamic_topics if matches(signal.topic)
+            ]
+            hits.extend((0.40, "long_term", t) for t in context.long_term_topics if matches(t))
+            if hits:
+                score, kind, topic = max(hits)
+                reasons.append(f"{kind}:{topic}")
+            weights = (("manual", 0.10),)
+        for name, weight in weights:
             matched = _matched(getattr(context, f"{name}_topics" if name != "manual" else "manual_terms"), text)
             if matched:
                 score += weight

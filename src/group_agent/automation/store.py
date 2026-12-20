@@ -14,6 +14,10 @@ from .models import DeliveryRecord, ExecutionRecord, PluginManifest, TaskSpec
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS control (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    paused INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS plugins (
     plugin_id TEXT PRIMARY KEY,
     version TEXT NOT NULL,
@@ -59,6 +63,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
 );
 CREATE INDEX IF NOT EXISTS executions_task_schedule ON executions(task_id, scheduled_at);
 CREATE INDEX IF NOT EXISTS deliveries_task_created ON deliveries(task_id, created_at);
+CREATE INDEX IF NOT EXISTS deliveries_by_execution ON deliveries(execution_id);
+CREATE INDEX IF NOT EXISTS tasks_due ON tasks(next_run_at) WHERE enabled=1;
 """
 
 
@@ -67,14 +73,35 @@ class AutomationStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.clock = clock
-        self.con = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        self.con = sqlite3.connect(self.path, isolation_level=None, timeout=0.1)
         self.con.row_factory = sqlite3.Row
-        self.con.execute("PRAGMA foreign_keys = ON")
-        self.con.execute("PRAGMA journal_mode = WAL")
-        self.con.executescript(SCHEMA)
+        try:
+            self.con.execute("PRAGMA journal_mode = WAL")
+            self.con.executescript(SCHEMA)
+        except BaseException:
+            self.con.close()
+            raise
 
     def close(self) -> None:
         self.con.close()
+
+    def paused(self) -> bool:
+        row = self.con.execute("SELECT paused FROM control WHERE singleton=1").fetchone()
+        return bool(row and row["paused"])
+
+    def set_paused(self, value: bool) -> None:
+        self.con.execute("INSERT OR REPLACE INTO control VALUES(1,?)", (int(value),))
+
+    def begin_manual(self, task_id: str) -> ExecutionRecord:
+        now = self.clock()
+        execution_id = uuid4().hex
+        key = f"manual:{execution_id}"
+        self.con.execute(
+            """INSERT INTO executions(execution_id,task_id,trigger_key,scheduled_at,started_at,status)
+               VALUES(?,?,?,?,?,'running')""",
+            (execution_id, task_id, key, now, now),
+        )
+        return ExecutionRecord(execution_id, task_id, key, now, "running")
 
     def register_plugin(self, manifest: PluginManifest) -> None:
         self.con.execute(
@@ -114,26 +141,55 @@ class AutomationStore:
             ),
         )
 
-    def set_task_next_run(self, task_id: str, next_run_at: float | None) -> None:
+    def disable_task(self, task_id: str) -> None:
         self.con.execute(
-            "UPDATE tasks SET next_run_at=?, updated_at=? WHERE task_id=?",
-            (next_run_at, self.clock(), task_id),
+            "UPDATE tasks SET enabled=0, next_run_at=NULL, updated_at=? WHERE task_id=?",
+            (self.clock(), task_id),
         )
 
     def task_rows(self) -> list[sqlite3.Row]:
         return list(self.con.execute("SELECT * FROM tasks ORDER BY task_id"))
 
-    def claim_execution(self, task_id: str, trigger_key: str, scheduled_at: float) -> ExecutionRecord | None:
+    def due_rows(self, now: float) -> list[sqlite3.Row]:
+        return list(
+            self.con.execute(
+                "SELECT * FROM tasks WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at, task_id",
+                (now,),
+            )
+        )
+
+    def task_row(self, task_id: str) -> sqlite3.Row | None:
+        return self.con.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+
+    def recover_interrupted(self) -> None:
+        # One host owns the instance database. Preserve keys and any recorded previews.
+        self.con.execute(
+            """UPDATE executions SET status='failed', ended_at=?, error='Interrupted'
+               WHERE status='running'""",
+            (self.clock(),),
+        )
+
+    def claim_execution(
+        self, task_id: str, trigger_key: str, scheduled_at: float, next_run_at: float
+    ) -> ExecutionRecord | None:
         execution_id = uuid4().hex
         now = self.clock()
-        try:
-            self.con.execute(
+        with self.con:
+            self.con.execute("BEGIN IMMEDIATE")
+            advanced = self.con.execute(
+                """UPDATE tasks SET next_run_at=?, updated_at=?
+                   WHERE task_id=? AND enabled=1 AND next_run_at=?""",
+                (next_run_at, now, task_id, scheduled_at),
+            )
+            if not advanced.rowcount:
+                return None
+            inserted = self.con.execute(
                 """INSERT INTO executions(execution_id,task_id,trigger_key,scheduled_at,started_at,status)
-                   VALUES(?,?,?,?,?,'running')""",
+                   VALUES(?,?,?,?,?,'running') ON CONFLICT(task_id,trigger_key) DO NOTHING""",
                 (execution_id, task_id, trigger_key, scheduled_at, now),
             )
-        except sqlite3.IntegrityError:
-            return None
+            if not inserted.rowcount:
+                return None
         return ExecutionRecord(execution_id, task_id, trigger_key, scheduled_at, "running")
 
     def finish_execution(self, execution_id: str, status: str, error: str | None = None) -> None:
@@ -155,24 +211,24 @@ class AutomationStore:
         reason: str | None,
     ) -> DeliveryRecord | None:
         delivery_id = uuid4().hex
-        try:
-            self.con.execute(
-                """INSERT INTO deliveries(delivery_id,execution_id,task_id,group_id,dedup_key,
+        inserted = self.con.execute(
+            """INSERT INTO deliveries(delivery_id,execution_id,task_id,group_id,dedup_key,
                                            kind,text,state,reason,created_at)
-                   VALUES(?,?,?,?,?,?,?,'preview',?,?)""",
-                (
-                    delivery_id,
-                    execution.execution_id,
-                    execution.task_id,
-                    group_id,
-                    dedup_key,
-                    kind,
-                    text,
-                    reason,
-                    self.clock(),
-                ),
-            )
-        except sqlite3.IntegrityError:
+                   VALUES(?,?,?,?,?,?,?,'preview',?,?)
+                   ON CONFLICT(task_id,group_id,dedup_key) DO NOTHING""",
+            (
+                delivery_id,
+                execution.execution_id,
+                execution.task_id,
+                group_id,
+                dedup_key,
+                kind,
+                text,
+                reason,
+                self.clock(),
+            ),
+        )
+        if not inserted.rowcount:
             return None
         return DeliveryRecord(
             delivery_id,
@@ -190,17 +246,24 @@ class AutomationStore:
         if task_id is None:
             return list(self.con.execute("SELECT * FROM executions ORDER BY scheduled_at"))
         return list(
-            self.con.execute("SELECT * FROM executions WHERE task_id=? ORDER BY scheduled_at", (task_id,))
+            self.con.execute(
+                "SELECT * FROM executions WHERE task_id=? ORDER BY scheduled_at", (task_id,)
+            )
         )
 
     def deliveries(self, task_id: str | None = None) -> list[sqlite3.Row]:
         if task_id is None:
             return list(self.con.execute("SELECT * FROM deliveries ORDER BY created_at"))
         return list(
-            self.con.execute("SELECT * FROM deliveries WHERE task_id=? ORDER BY created_at", (task_id,))
+            self.con.execute(
+                "SELECT * FROM deliveries WHERE task_id=? ORDER BY created_at", (task_id,)
+            )
         )
 
     def preview_rows(self) -> list[dict[str, Any]]:
-        return [dict(row) for row in self.con.execute("SELECT * FROM deliveries ORDER BY created_at")]
-
-
+        return [
+            dict(row)
+            for row in self.con.execute(
+                "SELECT * FROM deliveries WHERE state='preview' ORDER BY created_at, rowid"
+            )
+        ]

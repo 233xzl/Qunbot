@@ -151,7 +151,9 @@ def test_managed_draft_and_standalone_paths(tmp_path):
 GREP = "grep_group_history"
 READ = "read_group_history"
 MEM = "search_group_memory"
-TOOLS = {GREP, READ, MEM, "web_search", "read_url", "read_images"}
+PROFILE = "get_member_profile"
+UPDATE = "update_member_profile"
+TOOLS = {GREP, READ, MEM, PROFILE, UPDATE, "web_search", "read_url", "read_images"}
 
 
 async def capture(
@@ -234,6 +236,8 @@ async def test_answer_instructions_match_registered_tools(
 ):
     [(system, names, user)] = await capture(tmp_path, archive, memory, **options)
     assert names & {GREP, READ, MEM} == expected
+    assert (PROFILE in names) == (MEM in expected)
+    assert (UPDATE in names) == (MEM in expected)
     assert {name for name in TOOLS if name in system} == names
     assert all(name not in user for name in TOOLS - names)
     if "profile" in options:
@@ -252,9 +256,9 @@ async def test_collection_change_rebuilds_session_and_removes_memory(tmp_path, s
     assert first[:2] == second[:2]
     assert "专属群画像" in first[2]
     system, names, user = stopped
-    assert not names & {GREP, READ, MEM}
+    assert not names & {GREP, READ, MEM, PROFILE, UPDATE}
     assert "专属群画像" not in user
-    assert all(name not in system + user for name in (GREP, READ, MEM))
+    assert all(name not in system + user for name in (GREP, READ, MEM, PROFILE, UPDATE))
 
 
 @pytest.mark.parametrize(

@@ -13,15 +13,21 @@ from uuid import uuid4
 from fastapi import FastAPI, Request, Query
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 from .. import received_groups
 from ..config import ConfigError, MODELS_SCALARS, _models, load_gateway_credentials
 from ..config_service import ConfigService, load_bundle, materialize, schema
 from ..credentials import prepare_provider_keys
 from ..memory import MemoryStore
+from ..group_review import GroupReview, installed
+from ..group_snapshot import SnapshotScope
+from ..group_topics import TopicIndex
+from ..memory_evidence import ArchiveEvidence
 from ..runtime import RuntimeController, application_plan
 from . import monitor
 from .auth import Auth
+from .automation import automation_path, automation_router
 
 COOKIE = "qunbot_session"
 
@@ -70,6 +76,7 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.controller, app.state.auth, app.state.service = controller, auth, service
+    app.include_router(automation_router(controller))
     hosts = allowed_hosts or {"127.0.0.1:8765", "localhost:8765"}
 
     @app.middleware("http")
@@ -152,6 +159,8 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
 
     @app.get("/api/config")
     async def get_config():
+        from ..automation.plugins import ScheduledMessagePlugin
+
         draft_path = service.root / "draft.toml"
         draft = load_bundle(draft_path) if draft_path.is_file() else load_bundle(service.root)
         from ..persona import (
@@ -178,6 +187,9 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
             "draft_revision": draft.revision if draft_path.is_file() else None,
             "published_revision": service.status()["revision"],
             "schema": schema(),
+            "automation_plugins": {
+                ScheduledMessagePlugin.manifest.plugin_id: ScheduledMessagePlugin.manifest.version,
+            },
             "overrides": overrides,
             "credentials": credential_store(draft.settings).status(),
         }
@@ -196,6 +208,40 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
             r["group_id"] for r in group_catalog() if r["membership"] == "present"
         }:
             raise ConfigError("请选择已收到消息且已确认在群的群聊")
+
+    def validate_automation_targets(data, previous):
+        # Called after structural validation, both on save and on publication.
+        # Stale historical targets must not block unrelated edits or disabling a task.
+        config = data.get("automation", {})
+        targets = set()
+        for key, task in config.get("tasks", {}).items():
+            old = previous.automation.tasks.get(key)
+            plugin = task["plugin"]
+            old_plugin = previous.automation.plugins.get(plugin)
+            enabled = (
+                config.get("enabled")
+                and config["plugins"][plugin].get("enabled")
+                and task.get("enabled")
+            )
+            if old and old.plugin_id == plugin and (
+                not enabled
+                or (previous.automation.enabled and old_plugin and old_plugin.enabled and old.enabled)
+            ):
+                targets.update(set(task["groups"]) - set(old.groups))
+                targets.update(set(task.get("context_groups", ())) - set(old.context_groups))
+            else:
+                targets.update(task["groups"])
+        if not targets:
+            return
+        allowed = {
+            row["group_id"] for row in group_catalog()
+            if row["membership"] == "present" and row["enabled"]
+        }
+        if demo:
+            allowed.add("DEMO")
+        allowed.difference_update(data.get("identity", {}).get("blocked_groups", []))
+        if not targets <= allowed:
+            raise ConfigError("自动化任务请选择已确认在群且未停用的群聊")
 
     @app.get("/api/received-groups")
     def get_received_groups():
@@ -286,8 +332,13 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
                 and model.get("protocol") == "systemone"
             ):
                 raise ConfigError("SystemOne 已退役，请选择其他协议")
+
+        def before_write():
+            validate_automation_targets(editor, previous)
+            write_keys()
+
         draft = service.save_editor(
-            data["data"], data.get("prompts", {}), data.get("expected"), before_write=write_keys
+            data["data"], data.get("prompts", {}), data.get("expected"), before_write=before_write
         )
         effective = load_bundle(draft.path, overrides)
         return {
@@ -301,6 +352,8 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
 
         def publish():
             validate_profiles(candidate.settings.group_profiles)
+            if candidate.settings.automation.tasks:
+                validate_automation_targets(candidate.data, active().settings)
             if digest and load_bundle(source).revision != digest:
                 raise ConfigError("draft: changed; reload before applying")
             service.publish(source, expected, rollback_of=rollback_of)
@@ -446,12 +499,16 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
 
     def storage_paths():
         s = controller.settings
-        return {
+        paths = {
             "messages": s.serve_db,
             "knowledge": s.knowledge_db,
             "memory": s.memory.db_path,
             "billing": s.billing.db_path,
         }
+        automation = automation_path(controller)
+        if automation.is_file():
+            paths["automation"] = automation
+        return paths
 
     @contextmanager
     def open_memory():
@@ -476,6 +533,7 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
                 for q in (
                     "SELECT DISTINCT group_id FROM runs WHERE group_id IS NOT NULL",
                     "SELECT DISTINCT group_id FROM messages WHERE bot_id=?",
+                    "SELECT DISTINCT group_id FROM archive WHERE bot_id=?",
                 ):
                     try:
                         args = () if "runs" in q else (s.bot_id,)
@@ -503,6 +561,57 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
                 )
             return out
 
+    def brief_settings():
+        session = controller.session
+        return session.orchestrator.settings if session else controller.settings
+
+    def brief_action(gid, action, data):
+        s = brief_settings()
+        if not s.serve_db.is_file():
+            raise ConfigError("暂无归档库。")
+        mode = "rw" if action in {"draft", "topics"} else "ro"
+        with closing(sqlite3.connect(s.serve_db.resolve().as_uri() + "?mode=" + mode, uri=True)) as con:
+            con.row_factory = sqlite3.Row
+            now = time.time()
+            index = ArchiveEvidence(con, brief_settings, gid)
+            index.policy(now)
+            if action == "topics":
+                topics = TopicIndex(index)
+                topics.prepare(now)
+                topics.refresh(now)
+                scope = SnapshotScope(s.bot_id, gid, "admin_preview")
+                return topics.snapshot(now, scope=scope).value.model_dump(mode="json")
+            with open_memory() as ms:
+                review = GroupReview(ms, index)
+                if action == "draft":
+                    sample = review.prepare(now, instance / "backups")
+                    coverage = {
+                        "total": sample.total, "days": sample.days, "speakers": sample.speakers,
+                        "sampled": len(sample.items), "cost_cny": 0,
+                    }
+                    try:
+                        ident = review.propose(sample, now)
+                    except ConfigError as exc:
+                        return {"coverage": coverage, "reason": str(exc)}
+                    return {"coverage": coverage, "id": ident}
+                if not installed(ms.con):
+                    raise ConfigError("尚未生成群简介草稿。")
+                review.decide(data.get("id"), action, now, data.get("summary"))
+                return {"ok": True}
+
+    @app.post("/api/memory/{gid}/brief/{action}")
+    async def memory_review(gid: str, action: str, request: Request):
+        if action not in {"draft", "approve", "reject", "withdraw", "restore", "topics", "share", "unshare"}:
+            raise ConfigError("未知的简介操作。")
+        data = await body(request)
+        async with controller.lock:
+            try:
+                return await run_in_threadpool(brief_action, gid, action, data)
+            except PermissionError:
+                raise ConfigError("请检查本群记忆、归档和采集权限。") from None
+            except sqlite3.Error:
+                raise ConfigError("简介数据库不可用，请检查存储和归档状态。") from None
+
     @app.get("/api/memory/{gid}")
     def memory_detail(gid: str):
         s = controller.settings
@@ -522,9 +631,16 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
                     ]
                 except sqlite3.Error:
                     known_members = []
-        with open_memory() as ms:
+        with open_memory() as ms, database() as source:
+            brief = None
+            if source is not None:
+                try:
+                    brief = GroupReview(ms, ArchiveEvidence(source, brief_settings, gid)).detail(time.time())
+                except (PermissionError, sqlite3.Error):
+                    brief = None
             return {
                 "group_id": gid,
+                "brief": brief,
                 "enabled": s.memory_for_group(gid).enabled,
                 "engine_running": bool(controller.session),
                 "profile": ms.get_group_profile(gid),

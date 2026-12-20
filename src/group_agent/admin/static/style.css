@@ -828,6 +828,123 @@ pre {
 #dialog-content .field {
   margin: 10px 0;
 }
+.auto-header small {
+  width: 100%;
+  color: #90611f;
+}
+.auto-tabs {
+  display: flex;
+  gap: 18px;
+  margin: 24px 0 16px;
+  border-bottom: 1px solid #e5e9ef;
+}
+.auto-tabs button {
+  color: #606a79;
+  padding: 10px 4px;
+  border-bottom: 2px solid transparent;
+}
+.auto-tabs button[aria-pressed="true"] {
+  color: #246ef1;
+  border-color: currentColor;
+  font-weight: 600;
+}
+.auto-settings, .auto-toggle, .auto-task, .auto-record {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.auto-settings {
+  gap: 12px 22px;
+  margin-bottom: 16px;
+}
+.auto-toggle {
+  cursor: pointer;
+  gap: 7px;
+  flex-wrap: nowrap;
+  overflow-wrap: anywhere;
+}
+.auto-toggle input {
+  margin: 0;
+  flex-shrink: 0;
+}
+.auto-groups {
+  border: 1px solid #e1e4e9;
+  border-radius: 12px;
+  padding: 12px;
+  max-height: 175px;
+  overflow-y: auto;
+  min-width: 0;
+}
+.auto-groups .auto-toggle {
+  padding: 5px;
+}
+.auto-error {
+  color: #b64040;
+  margin-top: 10px;
+}
+.auto-task, .auto-record {
+  justify-content: space-between;
+  border-top: 1px solid #dfe4ed;
+  padding: 18px 0;
+  overflow-wrap: anywhere;
+}
+.auto-task > div:first-child {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.auto-task .toolbar {
+  gap: 6px;
+}
+.auto-task button {
+  padding: 7px 12px;
+}
+.auto-task button:disabled {
+  cursor: not-allowed;
+}
+.auto-settings small, .auto-task small, .auto-record small {
+  display: block;
+  color: #657185;
+}
+.auto-task small {
+  margin: 6px 0;
+}
+.auto-excerpt {
+  color: #53637a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.auto-record {
+  width: 100%;
+  text-align: left;
+}
+.auto-record > span:first-child {
+  flex: 0 1 280px;
+}
+.auto-record .auto-excerpt {
+  flex: 1;
+}
+.auto-record:hover {
+  background: #edf1f6;
+}
+@media (max-width: 760px) {
+  .auto-tabs {
+    gap: 0;
+    justify-content: space-between;
+    font-size: 13px;
+  }
+  .auto-record > span:first-child {
+    flex: 1;
+  }
+  .auto-record .auto-excerpt {
+    order: 3;
+    flex-basis: 100%;
+  }
+  #auto-filter {
+    max-width: 42vw;
+  }
+}
 @media (max-width: 700px) {
   .provider-row {
     align-items: flex-start;

@@ -17,12 +17,11 @@ def test_image_reservation_counts_visual_allowance_not_encoded_payload():
     from pydantic_ai.messages import ModelRequest, UserPromptPart
     from group_agent.models import _input_token_bound
 
-    small = [ModelRequest(parts=[UserPromptPart([BinaryContent(b"x", media_type="image/png")])])]
-    large = [
-        ModelRequest(
-            parts=[UserPromptPart([BinaryContent(b"x" * 1_000_000, media_type="image/png")])]
-        )
-    ]
+    # Hold the timestamp constant: its repr length varies with the microsecond.
+    part = UserPromptPart([BinaryContent(b"x", media_type="image/png")])
+    small = [ModelRequest(parts=[part])]
+    payload = BinaryContent(b"x" * 1_000_000, media_type="image/png")
+    large = [ModelRequest(parts=[replace(part, content=[payload])])]
     assert _input_token_bound(small) == _input_token_bound(large)
     assert _input_token_bound(large) >= 20_000
     assert (

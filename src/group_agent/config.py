@@ -7,6 +7,8 @@ import math
 import re
 from urllib.parse import urlsplit
 
+from .automation.config import AutomationSettings, parse_automation
+from .automation.models import AutomationConfigError
 from .policy import RuntimeLimits
 
 
@@ -190,6 +192,7 @@ class Settings:
     session: SessionSpec = field(default_factory=SessionSpec)
     archive: ArchiveSpec = field(default_factory=ArchiveSpec)
     memory: MemorySpec = field(default_factory=MemorySpec)
+    automation: AutomationSettings = field(default_factory=AutomationSettings, repr=False)
     prompts: dict[str, str] = field(default_factory=dict, repr=False)
     group_profiles: dict = field(default_factory=dict, repr=False)
     credential_refs: dict = field(default_factory=dict, repr=False)
@@ -1059,6 +1062,10 @@ def parse_settings(data: dict, path: Path) -> Settings:
         snowluma_path = Path(snowluma_db)
         if not snowluma_path.is_absolute():
             snowluma_path = (path.resolve().parent / snowluma_path).resolve()
+    try:
+        automation = parse_automation(data.get("automation", {}))
+    except AutomationConfigError as exc:
+        raise ConfigError(str(exc)) from None
     return Settings(
         bot_id=_identifier(identity.get("bot_id", "BOT"), "identity.bot_id"),
         owner_id=_identifier(identity.get("owner_id", "OWNER"), "identity.owner_id"),
@@ -1098,6 +1105,7 @@ def parse_settings(data: dict, path: Path) -> Settings:
         session=session,
         archive=archive,
         memory=memory,
+        automation=automation,
         prompts=data.get("_prompt_text", {}),
         credential_refs=data.get("credentials", {}),
     )

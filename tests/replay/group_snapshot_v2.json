@@ -1,0 +1,12 @@
+{
+  "schema_version": 2,
+  "revision": 13,
+  "as_of": "2026-12-19T14:00:00+08:00",
+  "expires_at": "2026-12-19T14:05:00+08:00",
+  "group_summary": "技术交流群，长期讨论软件开发和开源工具。",
+  "dynamic_topics": [
+    {"topic": "Gemini", "strength": 1.0},
+    {"topic": "地震", "strength": 0.5}
+  ],
+  "long_term_topics": ["Gemini", "软件开发", "开源工具"]
+}

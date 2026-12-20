@@ -156,6 +156,7 @@ class ServeSession:
         self.offline = offline
         self.memory = getattr(config, "memory", None)
         self.memory_extractor = None
+        self.automation = None
         if holder["live"]:
             holder["live"].set_pause_gate(pause.is_paused)
             holder["live"].enabled = lambda: self.settings.live_send
@@ -475,6 +476,22 @@ class RuntimeController:
                 if publish is not None:
                     settings = publish()
                 if session and plan["maintenance"]:
+                    automation = getattr(session, "automation", None)
+                    if automation and automation.host:
+                        # Pending edits may narrow access immediately, never broaden it.
+                        def permitted(group):
+                            return (
+                                settings.bot_id == self.settings.bot_id
+                                and settings.blocked_users <= self.settings.blocked_users
+                                and group not in settings.blocked_groups
+                                and group not in settings.collection.disabled_groups
+                                and settings.memory_for_group(group).enabled
+                                and settings.archive_for_group(group).enabled
+                                and settings.archive_for_group(group).retention_days
+                                >= self.settings.archive_for_group(group).retention_days
+                            )
+
+                        automation.host.restrict_context(settings.automation, permitted)
                     return {"state": "pending_maintenance", **plan}
                 if session:
                     for prepared in agent.values():

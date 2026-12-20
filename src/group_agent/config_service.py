@@ -90,6 +90,7 @@ GROUPS = {
     "session": set(SessionSpec.__dataclass_fields__),
     "archive": set(ArchiveSpec.__dataclass_fields__),
     "memory": set(MemorySpec.__dataclass_fields__),
+    "automation": {"enabled", "live_send", "plugins", "tasks"},
     "runtime": set(RuntimeLimits.__dataclass_fields__)
     - {"deadline_seconds", "context_messages", "moderation_threshold", "retention_days"},
     "model_roles": {"answer", "decision", "fallback", "memory"},
@@ -478,6 +479,12 @@ def build_bundle(data: dict, path: Path, overrides=None) -> ConfigBundle:
     from .gemini_search import SEARCH_PROMPT
 
     effective_data = plain(settings)
+    if "automation" not in data:
+        effective_data.pop("automation")  # retain pre-automation published digests
+    else:
+        for task in effective_data["automation"]["tasks"].values():
+            if not task["context_groups"]:
+                task.pop("context_groups")  # preserve existing preview revisions
     if settings.gateway_protocol == "onebot":
         effective_data.pop("gateway_protocol")
     if not settings.group_profiles:
@@ -589,6 +596,8 @@ def build_bundle(data: dict, path: Path, overrides=None) -> ConfigBundle:
 def effective(bundle):
     """Local inspection, with private values removed before serialization."""
     values = plain(bundle.settings)
+    # Targets and preview bodies are visible only in the authenticated editor.
+    values["automation"].pop("tasks")
     for key in (
         "bot_id",
         "owner_id",
@@ -662,6 +671,7 @@ def schema():
         "session": plain(defaults.session),
         "archive": plain(defaults.archive),
         "memory": {**plain(defaults.memory), "db_path": "data/memory/memory.sqlite3"},
+        "automation": plain(defaults.automation),
         "agent": {k: getattr(defaults, k) for k in GROUPS["agent"]},
         "serve": {k: getattr(defaults, {"db_path": "serve_db"}.get(k, k)) for k in GROUPS["serve"]},
         "shadow": {"db_path": defaults.shadow_db},
@@ -676,6 +686,7 @@ def schema():
         "session": SessionSpec,
         "archive": ArchiveSpec,
         "memory": MemorySpec,
+        "automation": type(defaults.automation),
     }
     result = {}
     for group, keys in GROUPS.items():
@@ -702,6 +713,7 @@ def schema():
                     "blocked_users",
                     "blocked_groups",
                     "disabled_groups",
+                    "tasks",
                     "base_url",
                     "db_path",
                     "snowluma_db",
@@ -898,7 +910,9 @@ class ConfigService:
                 "sources",
             } or before.get(key) == after.get(key):
                 continue
-            private = any(
+            private = (key.startswith("automation.tasks.") and (
+                key.endswith((".groups", ".context_groups")) or ".options." in key
+            )) or any(
                 part in key
                 for part in (
                     "bot_id",

@@ -573,6 +573,17 @@ async def _run_serve(
     session.memory = memory_store
     session.memory_extractor = memory_extractor
     session.use_profiles(await session.prepare_profiles(settings, initial=True))
+    if settings.automation.enabled:
+        from .automation.groups import ArchiveGroupSource
+        from .automation.service import AutomationService, database_path
+
+        session.automation = AutomationService(
+            settings.automation, database_path(settings.config_store, db_path, offline),
+            pause, stop, log,
+            group_source=ArchiveGroupSource(db_path, memory_store, lambda: orchestrator.settings),
+        )
+        stack.push_async_callback(session.automation.aclose)
+        await session.automation.start()
     on_session(session)
     cleanup_reports: list[dict] = []
 

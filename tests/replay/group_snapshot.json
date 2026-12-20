@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "revision": 12,
+  "as_of": "2026-12-19T14:00:00+08:00",
+  "expires_at": "2026-12-19T14:30:00+08:00",
+  "group_summary": "技术交流群，长期讨论软件开发和开源工具。",
+  "active_topics": ["编程助手"],
+  "recent_topics": ["模型工具调用"],
+  "long_term_topics": ["软件开发", "开源工具"]
+}

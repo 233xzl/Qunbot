@@ -22,6 +22,7 @@ const pages = [
   ["", "policy", "⚑", "群聊与运行策略"],
   ["", "budget", "◉", "预算策略"],
   ["管理", "memory", "◈", "群画像与记忆"],
+  ["", "automation", "◴", "自动化消息"],
   ["", "storage", "▤", "存储与知识"],
   ["", "system", "⚙", "系统设置"],
 ];
@@ -35,6 +36,7 @@ const descriptions = {
   policy: "设置群聊访问范围、并发与回复策略。",
   budget: "调整每日消费上限、降级阈值与计费参数。",
   memory: "查看、手工修正与锁定各群背景画像、群友印象及长期记忆，或立即触发增量提炼。",
+  automation: "配置定时任务，预览各群会收到的内容。当前只记录预览，不发送群消息。",
   storage: "查看数据库占用，预览保留策略和创建数据库快照。",
   system: "管理连接凭据、配置版本与实例设置。",
 };
@@ -95,6 +97,8 @@ function changed() {
   $("#dirty").hidden = false;
 }
 function showLogin() {
+  renderVersion++;
+  automationPage.reset();
   pendingProviderKeys.clear();
   $("#dialog-content").replaceChildren();
   if ($("#dialog").open) $("#dialog").close();
@@ -126,12 +130,13 @@ function empty(text) {
 function cards(items) {
   return `<div class="cards">${items.map(([label, value, unit, foot]) => `<div class="card"><div class="card-label">${label}</div><div class="metric">${value}<small>${unit || ""}</small></div><div class="card-foot">${foot || ""}</div></div>`).join("")}</div>`;
 }
-function modal(title, html, confirm) {
+function modal(title, html, confirm, confirmLabel = "确认应用") {
   $("#dialog-content").innerHTML = `<h2>${esc(title)}</h2>${html}`;
+  $("#dialog-confirm").textContent = confirmLabel;
   $("#dialog-confirm").hidden = !confirm;
   $("#dialog-confirm").onclick = async () => {
     try {
-      await confirm();
+      if ((await confirm()) === false) return;
       $("#dialog").close();
     } catch (e) {
       toast(e.message);
@@ -199,6 +204,7 @@ async function navigate(id) {
     "policy",
     "budget",
     "system",
+    "automation",
   ].includes(id);
   try {
     await render();
@@ -376,6 +382,7 @@ async function render() {
   const version = ++renderVersion;
   updateBadge();
   const content = $("#content");
+  if (page === "automation") return automationPage.render(version);
   if (page === "overview") {
     const gatewayLabel = status.gateway_protocol === "milky" ? "Milky" : "OneBot";
     const gatewayState = status.gateway_connected ? "已连接" :
@@ -548,11 +555,13 @@ async function render() {
     content.innerHTML =
       panel(
         "选择群聊与提炼状态",
-        `<div class="toolbar"><select id="mem-group">${groups.map((g) => `<option value="${esc(g.group_id)}" ${g.group_id === memoryGroup ? "selected" : ""}>${esc(g.name)} (${esc(g.group_id)})</option>`).join("")}</select><span class="badge ${detail.enabled ? "green" : ""}">${detail.enabled ? "已启用记忆" : "未启用自动提炼"}</span><span class="muted">上次提炼：${esc(time(ext.last_run_at))} · 游标 #${esc(ext.last_seq || 0)} · 状态：${esc(ext.last_status || "未运行")}</span><button id="mem-extract" class="secondary" ${detail.engine_running ? "" : "disabled"}>立即提炼一次</button></div>${detail.engine_running ? "" : '<p class="muted">提示：引擎未运行时仍可查看和手工修改记忆；启动引擎后可触发自动/立即提炼。</p>'}`,
+        `<div class="toolbar"><select id="mem-group">${groups.map((g) => `<option value="${esc(g.group_id)}" ${g.group_id === memoryGroup ? "selected" : ""}>${esc(g.name)} (${esc(g.group_id)})</option>`).join("")}</select><span class="badge ${detail.enabled ? "green" : ""}">${detail.enabled ? "已启用记忆" : "未启用自动提炼"}</span><span class="muted">上次提炼：${esc(time(ext.last_run_at))} · 游标 #${esc(ext.last_seq || 0)} · 状态：${esc(ext.last_status || "未运行")}</span><button id="mem-extract" class="secondary" ${detail.engine_running ? "" : "disabled"}>立即提炼一次</button></div>${ext.last_status === "ok" && ext.last_summary ? `<p class="muted">${esc(ext.last_summary)}</p>` : ""}${detail.engine_running ? "" : '<p class="muted">提示：引擎未运行时仍可查看和手工修改记忆；启动引擎后可触发自动/立即提炼。</p>'}`,
       ) +
+      briefPanel(detail) +
+      '<p class="muted">启用记忆和回答工具且查询次数大于 0 时，Bot 可在对话中按提问人自述更新本人的摘要和标签。锁定成员画像后，后台和对话都不能改写该画像。</p>' +
       panel(
         "群背景画像",
-        `<form id="mem-profile-form"><label class="field">群背景概述<textarea id="mem-p-summary" rows="3">${esc(prof.summary || "")}</textarea></label><div class="grid2"><label class="field">常聊话题<input id="mem-p-topics" value="${esc(prof.topics || "")}"></label><label class="field">群风与黑话<input id="mem-p-style" value="${esc(prof.style_notes || "")}"></label></div><label class="field">管理台补充说明（自动提炼不会覆盖）<textarea id="mem-p-manual" rows="2">${esc(prof.manual_notes || "")}</textarea></label><div class="toolbar"><label><input type="checkbox" id="mem-p-locked" ${prof.locked ? "checked" : ""}> 锁定群画像（禁止自动提炼覆盖）</label><button type="submit" class="primary">保存群画像</button></div></form>`,
+        `<p class="muted">样本充足且从未保存过群背景或生成过审核草稿时，记忆提炼会初始化一次。之后由管理员编辑或确认新简介，立即提炼也不会覆盖。</p><form id="mem-profile-form"><label class="field">群背景概述<textarea id="mem-p-summary" rows="3">${esc(prof.summary || "")}</textarea></label><div class="grid2"><label class="field">常聊话题<input id="mem-p-topics" value="${esc(prof.topics || "")}"></label><label class="field">群风与黑话<input id="mem-p-style" value="${esc(prof.style_notes || "")}"></label></div><label class="field">管理台补充说明（自动提炼不会覆盖）<textarea id="mem-p-manual" rows="2">${esc(prof.manual_notes || "")}</textarea></label><div class="toolbar"><label><input type="checkbox" id="mem-p-locked" ${prof.locked ? "checked" : ""}> 锁定群画像（暂停生成与采纳简介草稿）</label><button type="submit" class="primary">保存群画像</button></div></form>`,
       ) +
       panel(
         "长期记忆条目",
@@ -568,6 +577,7 @@ async function render() {
           : empty("暂无群成员画像。"),
         `<button id="mem-add-member" class="secondary">＋ 新增/修正成员</button>`,
       );
+    bindBriefReview(memoryGroup);
     $("#mem-group").onchange = (e) => {
       memoryGroup = e.target.value;
       rerender();
@@ -700,6 +710,7 @@ async function render() {
             knowledge: "长期知识",
             memory: "群画像与记忆",
             billing: "账号账本",
+            automation: "自动化消息",
           }[x.name],
           (x.bytes / 1048576).toFixed(2),
           "MB",
@@ -731,7 +742,7 @@ async function render() {
         const r = await api("storage/backup", {});
         modal(
           "数据库快照已保存",
-          `<p>${esc(r.path)}</p><p class="muted">包含消息、知识、群记忆与账本数据库；媒体及配置仍在实例目录中。</p>`,
+          `<p>${esc(r.path)}</p><p class="muted">包含已有的消息、知识、群记忆、账本和自动化数据库；媒体及配置仍在实例目录中。</p>`,
         );
       } catch (e) {
         toast(e.message);
@@ -1316,6 +1327,8 @@ function resultToast(r) {
 }
 function prettyChange(path) {
   const [group, name] = path.split(".");
+  if (group === "automation" && path.split(".").length > 2)
+    return path.split(".")[2] + " · " + settingsText.label(path);
   const owner =
     group === "group_profiles"
       ? groupChoices.find((r) => r.group_id === name)?.name || "本群"
@@ -1337,7 +1350,8 @@ async function save(apply) {
     });
     pendingProviderKeys.clear();
     cfg = await api("config");
-    renderEditor();
+    if (page === "automation") rerender();
+    else renderEditor();
     cfg.draft_revision = r.draft_revision;
     dirty = false;
     $("#dirty").hidden = true;
@@ -1361,6 +1375,7 @@ async function save(apply) {
         $("#save-status").textContent =
           result.state === "applied" ? "运行引擎已采用" : "配置已发布";
         updateBadge();
+        if (page === "automation") rerender();
       },
     );
   } catch (e) {
@@ -1390,7 +1405,7 @@ async function refresh() {
     }
   }
   if (
-    ["overview", "requests"].includes(page) &&
+    ["overview", "requests", "automation"].includes(page) &&
     !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)
   )
     await render();

@@ -21,6 +21,7 @@ CLI 发布的版本在下次受控启动时采用。管理台支持在线应用�
 | 配置域 | 内容与默认 | 实际消费者 |
 | --- | --- | --- |
 | `identity` | bot/owner、群与用户黑名单 | Admission / Intake / 发布前复查 |
+| `automation` | 全局、插件、任务默认关闭，仅允许文字预览。`tasks.<id>.context_groups` 默认空，显式授权目标群的[群上下文](AUTOMATION.md#a7-群上下文)。[配置示例与时区](AUTOMATION.md#注册与配置) | ConfigService / AutomationHost，读取撤权发布后立即收紧，其余停启 Agent 后采用 |
 | `agent` | 工具循环、必要判断、思考策略、同模型重试、`web_enabled=true` | `build_live_config`、LiveAgent、实时回放 |
 | `connections` | 协议、地址、认证引用、Vertex 连接参数 | 合并到 ModelSpec，再交协议适配器 |
 | `models` / `model_roles` | 型号、报价、超时、参数；answer/decision/fallback/memory | 生成、回退、熔断、记忆提炼、用量计价 |
@@ -29,7 +30,7 @@ CLI 发布的版本在下次受控启动时采用。管理台支持在线应用�
 | `budgets` | 总期限 120 秒、上下文上限 80 条、每日普通用户上限 ¥3 | Settings.limits / RunFlow / UsageLedger |
 | `runtime` | 全局/用户并发 4/2、队列 32/4、3 搜 5 读 8 图、工具超时 25 秒、结束预留 30 秒、80%/100% 闸门；每群受理频率 `group_admit_max` / `group_admit_window_minutes`（默认不限、10 分钟，决定多少提问被回答）；发送限速 `group_min_interval_seconds` / `group_per_minute` / `account_per_minute`（同群间隔 2 秒、每群每分钟 10 条、账号所有群合计每分钟 20 条，只让已生成的消息排队顺延，不拒绝提问） | 调度、发送限速、工具预算、每日预算判断、受理频率 |
 | `archive` | 群聊文字归档，默认关闭；保留 180 天，每次提问最多搜索 3 次、读取 5 次 | 消息入库、`archive.HistoryTools`、清理计划 |
-| `memory` | 群背景画像、群成员画像与长期记忆，默认关闭；定时增量提炼、独立日预算、`search_group_memory` 检索 | `MemoryStore`、`MemoryExtractor`、LiveAgent 回答与管理台 |
+| `memory` | 群背景画像、群成员画像与长期记忆，默认关闭；定时增量提炼、独立日预算、`search_group_memory` 与 `get_member_profile` 检索 | `MemoryStore`、`MemoryExtractor`、LiveAgent 回答与管理台 |
 | `session` | 群会话默认关闭。开启后默认以 10,000 token、闲置 20 分钟、段龄 120 分钟为换段条件。启用 recent 时热窗口内可到 16,000 token。每轮最多补入 40 条新群消息 | LiveAgent 回答请求、`session.SessionManager` |
 | `collection` / `retention` | 采集、媒体下载；24 小时普通消息、7 天关联消息、2 GB 媒体 | MediaCollector / 清理计划与执行 |
 | `serve` / `shadow` / `knowledge` | 数据路径、发送、自同步、失败回复、表情与主人控制 | 运行入口、各业务存储 |
@@ -74,7 +75,11 @@ CLI 发布的版本在下次受控启动时采用。管理台支持在线应用�
 
 **卡片、B 站链接与实名上下文。** 分享卡片支持通用 JSON 与 XML 结构解析并在合并转发中展开；B 站视频链接补充标签、分 P 标题、封面图与置顶/高赞热评线索，B 站非视频链接自动回退到网页读取。消息与归档保存成员群名片/昵称快照，提示词中按群友实名展示并对同群重名附加后缀区分，回复继续禁止输出真实 QQ 号。
 
-**长期记忆与群画像（`[memory]`）。** 默认关闭。开启后在独立数据库 `memory.db_path`（默认 `data/memory/memory.sqlite3`）按群保存群背景画像（主题、群内黑话、氛围与人工备注）、群成员画像（常用称呼、偏好与印象）和群长期记忆条目。后台定时任务每隔 `interval_minutes` 分钟检查一次，当某群新增有效聊天达到 `min_messages` 条且未超出 `daily_cost_cny` 日预算时，调用 `model_roles.memory` 指定的模型（未设时回退 `decision` / `answer`）增量提炼并更新，人工锁定的条目与手写备注不会被覆盖。回答时在 `<memory>` 数据分区按需注入本群背景画像、涉及成员画像及最相关记忆，并提供 `search_group_memory` 工具（单次最多调用 `searches` 次）。群个性化可在 `group_profiles.<群号>.memory` 中覆盖 `enabled`、`interval_minutes` 和 `min_messages`。
+**长期记忆与群画像（`[memory]`）。** 默认关闭。开启后在独立数据库 `memory.db_path`（默认 `data/memory/memory.sqlite3`）按群保存群背景画像（主题、群内黑话、氛围与人工备注）、群成员画像（常用称呼、偏好与印象）和群长期记忆条目。后台默认每 60 秒检查一次。自动提炼要求同群距上次运行至少 `interval_minutes` 分钟（默认 240）、新增聊天达到 `min_messages` 条（默认 50）且未超出 `daily_cost_cny` 日预算。满足条件后，调用 `model_roles.memory` 指定的模型（未设时回退 `decision` / `answer`）增量提炼并更新，人工锁定的条目与手写备注不会被覆盖。回答时 `<memory>` 只带生效的审核简介或原群画像概述，最多 300 字。`get_member_profile` 按会话成员代号查摘要和标签，单次最多 3 人。`search_group_memory` 查主题事实和会话称呼候选。两者共用每次提问的 `searches` 上限，默认 3 次。群个性化可在 `group_profiles.<群号>.memory` 中覆盖 `enabled`、`interval_minutes` 和 `min_messages`。
+
+**对话更新。** 本群开启记忆、采集和回答工具，且 `memory.searches` 大于 0 时，正常预算下的回答模型可先查本人，再用 `update_member_profile` 依据当次自述更正摘要或标签。每问至多保存一次，立即生效。设 `searches = 0` 会关闭回答时的记忆读写，仍保留群简介与后台提炼。锁定具体成员可同时阻止两种自动更新。详见[对话更新](GROUP-MEMORY.md#对话中主动更新成员画像)。
+
+**提炼与维护。** 定期提炼和“立即提炼一次”都可写入成员印象和长期事实，自动跳过冲突、缺证据和已锁定的成员。开启记忆、文字归档及采集后，未保存过背景且没有简介审核历史的群在近 30 天实时归档满足 300 条去重有效文字、5 人、3 天时，可在提炼请求中附加最多 120 条样本用于初始化。首次写入后，背景仅由管理员主动编辑或确认新版。已建立话题索引时，同一请求还可标注近期话题。详见[群认知设计](GROUP-MEMORY.md)。
 
 <a id="memory-recovery"></a>
 
@@ -86,7 +91,7 @@ CLI 发布的版本在下次受控启动时采用。管理台支持在线应用�
 2. 对每份备份运行 `PRAGMA quick_check`，确认返回 `ok`。核对群画像、成员画像、事实、提炼进度四张表的行数和人工锁定记录。仅有一个有效来源且目标不存在时，从已核验的备份恢复至目标。目标已存在或有多个来源时，先比对各库内容，在副本上确认保留或合并方案，保留所有原件。
 3. 核验目标库后，将旧库连同附属文件归档到上述路径之外。重载配置，核对管理台画像、人工备注和运行时路径。恢复时先停写，另存当前库，再从对应备份还原。配置回滚只切换配置版本，数据恢复单独处理。
 
-**回答工具的可用范围。** `config prompts` 预览全局配置。回答时按本群配置、采集权限、预算和实际注册工具装配内置取证提示。查发言用 `grep_group_history`，读命中前后文用 `read_group_history`，查画像和长期事实用 `search_group_memory`。归档搜索次数为零时，两个历史工具都关闭。读取次数为零时只保留搜索。记忆搜索次数为零时仍可注入已启用的画像。停采后不注入画像，也不开放历史和记忆检索。预算降级时关闭回答工具。工具集合、采集权限或画像注入权限变化会重建会话。自定义提示中的手写取证要求由配置者维护。
+**回答工具的可用范围。** `config prompts` 预览全局配置。回答时按本群配置、采集权限、预算和实际注册工具装配内置取证提示。查发言用 `grep_group_history`，读命中前后文用 `read_group_history`，查成员用 `get_member_profile`，查长期事实用 `search_group_memory`。归档搜索次数为零时，两个历史工具都关闭。读取次数为零时只保留搜索。记忆搜索次数为零时仍可带入群简介。停采后不注入简介，也不开放历史和记忆检索。预算降级时关闭回答工具。工具集合、采集权限、简介版本或已读取的档案内容变化会重建会话。自定义提示中的手写取证要求由配置者维护。
 
 上下文方案 C 的规则集合、框架权限、工具 schema、模型工具循环的内部轮次上限仍由代码定义。`runtime` 不开放尚未接入在线行为的 `moderation_threshold`、`retention_days`；原文保留使用 `retention`。工具次数可设为 0，其余数量/期限为正数；工具执行同时受总期限和模型轮次上限约束。
 

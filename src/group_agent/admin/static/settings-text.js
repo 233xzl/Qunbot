@@ -44,6 +44,7 @@ const settingsText = (() => {
     };
     if (parts.length === 1 && flat[parts[0]]) return flat[parts[0]];
     if (parts[0] === "credential_refs") parts[0] = "credentials";
+    if (parts[0] === "automation" && parts.length >= 4) parts[2] = "*";
     if (parts[0] === "group_profiles" && parts.length >= 4)
       return key(parts.slice(2));
     if (
@@ -83,6 +84,7 @@ const settingsText = (() => {
     }
   }
   function value(path, v) {
+    if (v === "[redacted]") return "已隐藏";
     if (typeof v === "boolean") return t(v ? "common.on" : "common.off");
     if (v == null) return t("common.unset");
     const field = key(path).split(".").pop();

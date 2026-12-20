@@ -8,7 +8,7 @@ import sqlite3
 import pytest
 
 from group_agent.app import main
-from group_agent.config import ModelSpec, Settings
+from group_agent.config import MemorySpec, ModelSpec, Settings
 from group_agent.gateway import READ_ONLY_ACTIONS
 from group_agent.serve import DRY_ANSWER, run_serve
 from group_agent.store import Store
@@ -84,6 +84,7 @@ def settings_for(tmp_path) -> Settings:
         bot_id="BOT",
         owner_id="OWNER",
         secrets_file=secrets,
+        memory=MemorySpec(db_path=tmp_path / "memory.sqlite3"),
         models={"gemini": GEMINI, "deepseek": DEEPSEEK},
     )
 

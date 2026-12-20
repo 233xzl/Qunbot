@@ -147,6 +147,8 @@ class GroupSession:
     archive_refs: dict[str, ArchiveSource] = field(default_factory=dict)
     archive_carry: set[ArchiveSource] = field(default_factory=set)
     memory_revision: int = 0
+    member_refs: dict[str, tuple[str, str]] = field(default_factory=dict)
+    memory_reads: dict[tuple[str, str | int], bytes] = field(default_factory=dict)
     users: set[str] = field(default_factory=set)  # authors of known messages
     answer_ids: set[str] = field(default_factory=set)  # QQ ids of committed answers
     cutoff_time: float | None = None  # production time of the last turn's newest message
@@ -176,6 +178,8 @@ class SessionView:
     archive_refs: dict[str, ArchiveSource] = field(default_factory=dict)
     archive_carry: set[ArchiveSource] = field(default_factory=set)
     memory_revision: int = 0
+    member_refs: dict[str, tuple[str, str]] = field(default_factory=dict)
+    memory_reads: dict[tuple[str, str | int], bytes] = field(default_factory=dict)
     carry: list[dict] = field(default_factory=list)  # first turn of a compacted segment
     # Filled by the run while rendering / answering.
     request: dict | None = None  # the request event of this turn
@@ -249,6 +253,7 @@ class SessionManager:
             # Carried answers may depend on archive evidence. Keep the validity
             # checks but retire ids whose tool results left the visible history.
             current.archive_carry = old.archive_carry.union(old.archive_refs.values())
+            current.memory_reads = dict(old.memory_reads)
             current.turns = list(turns)
             current.carry = carried_events(turns, bot_id)
             # Recalls and blocks of carried messages still invalidate the new segment.
@@ -279,6 +284,8 @@ class SessionManager:
             archive_refs=dict(current.archive_refs),
             archive_carry=set(current.archive_carry),
             memory_revision=current.memory_revision if current.version else 0,
+            member_refs=dict(current.member_refs),
+            memory_reads=dict(current.memory_reads),
             answer_ids=frozenset(current.answer_ids),
             cutoff_time=current.cutoff_time,
             spec=spec,
@@ -310,6 +317,8 @@ class SessionManager:
         current.known = set(view.known) | view.shown
         current.partial = view.partial
         current.archive_refs = dict(view.archive_refs)
+        current.member_refs = dict(view.member_refs)
+        current.memory_reads = dict(view.memory_reads)
         current.attached_images = set(view.attached_images) | view.shown_images
         if view.shown_memory_revision is not None:
             current.memory_revision = view.shown_memory_revision
