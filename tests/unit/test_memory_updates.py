@@ -10,7 +10,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage
 import pytest
 
-from group_agent.config import Collection, MemorySpec
+from group_agent.config import Collection, MemorySpec, ModelCredentials
 from group_agent.group_snapshot import SnapshotScope
 from group_agent.group_topics import HOUR, TopicIndex
 from group_agent.contracts import Message
@@ -82,6 +82,42 @@ class Updates(Lab):
 def lab():
     with closing(Store(":memory:")) as store, closing(MemoryStore()) as memory:
         yield Updates(store, memory)
+
+
+async def test_provider_factory_returns_one_model_and_batch_closes_client(lab, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    lab.burst()
+    lab.extractor.model_builder = None
+    creds = ModelCredentials("https://example.invalid", "test")
+    monkeypatch.setattr("group_agent.memory.load_model_credentials", lambda *_: creds)
+    model = FunctionModel(lab.respond, profile=ModelProfile(supports_json_schema_output=True))
+    model.client = AsyncMock()
+
+    def build(spec, credentials):
+        assert spec == lab.cfg.models["gemini"] and credentials is creds
+        return model
+
+    monkeypatch.setattr("group_agent.memory.build_pai_model", build)
+    result = await lab.extractor.run_once()
+    assert result[0]["members_changed"] == 1
+    model.client.aio.aclose.assert_awaited_once()
+
+
+async def test_provider_init_failure_records_status_and_keeps_cursor(lab, monkeypatch):
+    lab.burst()
+    lab.extractor.model_builder = None
+
+    def fail(*args):
+        raise ValueError("private details")
+
+    monkeypatch.setattr("group_agent.memory.load_model_credentials", fail)
+    result = await lab.run()
+    assert result["error"] == "ModelCallError"
+    state = lab.memory.extraction_status("G")
+    assert state["last_status"] == "error:ModelCallError"
+    assert state["last_seq"] == 0
+    assert (await lab.run())["status"] == "interval_wait"
 
 
 async def test_initialization_is_once_even_with_manual_extraction(lab):

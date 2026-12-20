@@ -241,7 +241,6 @@ def test_memory_extractor_anonymizes_and_respects_thresholds_and_budget(tmp_path
             )
         res_cap = asyncio.run(extractor.extract_group("G1", manual=True))
         assert res_cap["status"] == "budget_capped"
-        asyncio.run(extractor.aclose())
     finally:
         ms.close()
         store.close()

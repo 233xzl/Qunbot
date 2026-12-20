@@ -1025,7 +1025,6 @@ class MemoryExtractor:
         self.clock = clock
         self.model_builder = model_builder
         self._group_locks: dict[str, asyncio.Lock] = {}
-        self._model_cache: dict[tuple[str, str, str, str], tuple[Any, Any]] = {}
 
     def _lock_for(self, group_id: str) -> asyncio.Lock:
         lock = self._group_locks.get(group_id)
@@ -1034,32 +1033,13 @@ class MemoryExtractor:
             self._group_locks[group_id] = lock
         return lock
 
-    async def aclose(self) -> None:
-        cached = list(self._model_cache.values())
-        self._model_cache.clear()
-        for _, close_cb in cached:
-            if close_cb is not None:
-                try:
-                    res = close_cb()
-                    if asyncio.iscoroutine(res):
-                        await res
-                except Exception:
-                    pass
-
-    async def _get_pai_model(self, spec: ModelSpec, settings: Settings):
+    def _build_model(self, spec: ModelSpec, settings: Settings):
         if self.model_builder is not None:
             return self.model_builder(spec, settings)
         if self.dry_models:
             return _dry_memory_model()
         creds = load_model_credentials(settings.credentials, spec)
-        key = (spec.name, spec.protocol, spec.model, creds.base_url, creds.api_key, creds.project)
-        hit = self._model_cache.get(key)
-        if hit is not None:
-            return hit[0]
-        await self.aclose()
-        pai_model, close_cb = build_pai_model(spec, creds)
-        self._model_cache[key] = (pai_model, close_cb)
-        return pai_model
+        return build_pai_model(spec, creds)
 
     def _spent_today(self, now: float) -> float:
         day = _cn_day(now)
@@ -1246,8 +1226,10 @@ class MemoryExtractor:
             )
             batch_prompt = "\n".join(prompt_parts)
 
-            pai_model = await self._get_pai_model(model_spec, eff)
-            live_model = LiveModel(model_spec, lambda: pai_model, self.ledger)
+            # Each batch owns its client, including concurrent runs for other groups.
+            live_model = LiveModel(
+                model_spec, lambda: self._build_model(model_spec, eff), self.ledger
+            )
             mode = "native" if live_model.supports_native_output else "tool"
             token = CURRENT_GROUP.set(gid)
             try:
@@ -1271,6 +1253,7 @@ class MemoryExtractor:
                 return {"ok": False, "status": "error", "error": type(exc).__name__, "processed": 0}
             finally:
                 CURRENT_GROUP.reset(token)
+                await live_model.aclose()
 
             if not self._batch_current(settings, gid, rows, manual):
                 if self.settings_getter().bot_id == settings.bot_id:

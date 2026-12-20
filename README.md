@@ -2,7 +2,7 @@
 
 Qunbot 是一个 QQ 群聊机器人后端，支持 OneBot v11 和 Milky。Qunbot 负责群聊上下文、模型调用、搜索、显式教学和回复发送。每个群可以继承全局配置，也可以单独指定人设、模型和每日预算。
 
-当前包版本为 **0.7.0**。下载和升级步骤见下文，各版本变化见[更新日志](CHANGELOG.md)。运行 `uv run --locked qunbot --version` 可查看本地版本号。
+当前包版本为 **0.7.1**。下载和升级步骤见下文，各版本变化见[更新日志](CHANGELOG.md)。运行 `uv run --locked qunbot --version` 可查看本地版本号。
 
 - **[自动化消息](docs/AUTOMATION.md)** 默认关闭。管理台可配置定时文字、目标群和预览计划，查看执行记录。当前版本仅生成本地预览，不向群发送自动消息。
 - **[群画像与记忆](docs/GROUP-MEMORY.md)** 默认关闭。支持一次性生成群背景、管理员主动维护、近期话题、成员画像按需读取和本人即时纠错。
@@ -39,7 +39,7 @@ Windows 安装完成后，可用仓库内的 `.\qunbot.cmd` 代替 `uv run qunbo
 .\qunbot.cmd admin start --instance data/production
 ```
 
-升级到 0.7.0 前，请先备份实例数据库和配置。若旧版本启用过长期记忆且没有显式设置 `memory.db_path`，请核对[旧记忆库位置与恢复步骤](docs/CONFIGURATION.md#memory-recovery)。
+升级到 0.7.1 前，请先备份实例数据库和配置。若旧版本启用过长期记忆且没有显式设置 `memory.db_path`，请核对[旧记忆库位置与恢复步骤](docs/CONFIGURATION.md#memory-recovery)。
 
 **已开启记忆的实例请留意行为变化。** 群背景首次生成后由管理员主动维护。回答模型可在本人明确自述或纠正时按需查档并更新画像。设置 `memory.searches = 0` 可关闭对话中的记忆读写，保留群简介和后台提炼。锁定单个成员可阻止后台和对话改写该画像。详见[配置说明](docs/CONFIGURATION.md)。
 

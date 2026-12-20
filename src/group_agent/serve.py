@@ -569,7 +569,6 @@ async def _run_serve(
         ledger=usage,
         dry_models=dry_models,
     )
-    stack.push_async_callback(memory_extractor.aclose)
     session.memory = memory_store
     session.memory_extractor = memory_extractor
     session.use_profiles(await session.prepare_profiles(settings, initial=True))
