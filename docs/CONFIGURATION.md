@@ -21,7 +21,7 @@ CLI 发布的版本在下次受控启动时采用。管理台支持在线应用�
 | 配置域 | 内容与默认 | 实际消费者 |
 | --- | --- | --- |
 | `identity` | bot/owner、群与用户黑名单 | Admission / Intake / 发布前复查 |
-| `automation` | 全局、插件、任务默认关闭，仅允许文字预览。`tasks.<id>.context_groups` 默认空，显式授权目标群的[群上下文](AUTOMATION.md#a7-群上下文)。[配置示例与时区](AUTOMATION.md#注册与配置) | ConfigService / AutomationHost，读取撤权发布后立即收紧，其余停启 Agent 后采用 |
+| `automation` | 全局、插件、任务默认关闭。正式投递还要求 serve 和 automation 的 live_send 同时开启、任务 mode 为 live。`tasks.<id>.context_groups` 默认空，显式授权目标群的[群上下文](AUTOMATION.md#a7-群上下文)。[配置示例与时区](AUTOMATION.md#注册与配置) | ConfigService / AutomationHost，读取撤权发布后立即收紧，其余停启 Agent 后采用 |
 | `agent` | 工具循环、必要判断、思考策略、同模型重试、`web_enabled=true` | `build_live_config`、LiveAgent、实时回放 |
 | `connections` | 协议、地址、认证引用、Vertex 连接参数 | 合并到 ModelSpec，再交协议适配器 |
 | `models` / `model_roles` | 型号、报价、超时、参数；answer/decision/fallback/memory | 生成、回退、熔断、记忆提炼、用量计价 |

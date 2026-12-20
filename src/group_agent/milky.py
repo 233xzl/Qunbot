@@ -328,18 +328,21 @@ class MilkyGateway(OneBotGateway):
                 },
             )
         if action == SEND_ACTION:
-            quote, text = p["message"]
-            if quote["type"] != "reply" or text["type"] != "text":
+            parts = p["message"]
+            kinds = [s["type"] for s in parts]
+            if kinds == ["reply", "text"]:
+                seq = self.ids.remote(gid, parts[0]["data"]["id"])
+                message = [{"type":"reply","data":{"message_seq":seq}}, parts[1]]
+            elif kinds == ["text"]:
+                message = parts
+            elif kinds == ["image"] and parts[0]["data"]["file"].startswith("base64://"):
+                message = [{"type":"image","data":{"uri":parts[0]["data"]["file"],"sub_type":"normal"}}]
+            else:
                 raise ActionRefused("bad_request")
-            seq = self.ids.remote(gid, quote["data"]["id"])
-            body = {
-                "group_id": gid,
-                "message": [
-                    {"type": "reply", "data": {"message_seq": seq}},
-                    {"type": "text", "data": {"text": text["data"]["text"]}},
-                ],
-            }
+            body = {"group_id":gid, "message":message}
             await self._verify_write()
+            if (guard := p.get("_before_write")) and not await guard():
+                raise ActionRefused("revoked")
             progress["written"] = True
             data = await self._post("send_group_message", body)
             return {"message_id": self.ids.local(gid, data["message_seq"])}

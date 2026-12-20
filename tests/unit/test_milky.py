@@ -242,11 +242,20 @@ async def test_transport_and_capabilities(wire):
                 message=[segment("reply", message_seq=7), segment("text", text="answer")],
             ),
         )
+        for outgoing, expected in [
+            (segment("text",text="notice"),segment("text",text="notice")),
+            (segment("image",file="base64://YWJj"),segment("image",uri="base64://YWJj",sub_type="normal")),
+        ]:
+            assert (await send.send_group_msg("202",[outgoing])).message_id=="m:42"
+            assert wire.requests[-1]==("send_group_message",dict(group_id=GROUP,message=[expected]))
+        async def denied():
+            return False
+        assert (await send.send_group_msg("202",segments,before_write=denied)).status=="failed"
         wire.send_result = {"invalid": "unknown delivery"}
         assert (await send.send_group_msg("202", segments)).status == "uncertain"
         wire.user = 404
         assert (await send.send_group_msg("202", segments)).status == "failed"
-        assert sum(name == "send_group_message" for name, _ in wire.requests) == 2
+        assert sum(name == "send_group_message" for name, _ in wire.requests) == 4
     finally:
         stop.set()
         await task

@@ -65,7 +65,7 @@ class SendRateLimiter:
         self.by_group: dict[str, list[float]] = {}
         self.account: list[float] = []
 
-    def reserve(self, group_id: str, now: float) -> float:
+    def reserve(self, group_id: str, now: float, *, immediate_only=False) -> float:
         group = self.by_group.setdefault(group_id, [])
         t = now
         while True:
@@ -78,6 +78,8 @@ class SendRateLimiter:
             if later is None:
                 break
             t = later
+        if immediate_only and t > now:
+            return t  # Background sends never reserve a future turn ahead of an answer.
         group.append(t)  # per-group reservations are monotonic by construction
         insort(self.account, t)
         return t

@@ -56,13 +56,16 @@ const automationPage = (() => {
       stateNames[info.state];
     const details = [
       info.error,
+      info.model_usage && ("今日模型请求 " + info.model_usage.requests + " 次，预算占用 ¥" +
+        info.model_usage.used_cny.toFixed(4) + " / ¥" + info.model_usage.cap_cny +
+        "，其中预留或待核对 ¥" + info.model_usage.held_cny.toFixed(4)),
       info.agent_paused && "Agent 已暂停",
       info.paused && "自动化已单独暂停",
       status.pending && "有已发布的配置待重启采用",
     ].filter(Boolean);
     return `<div class="monitor-toolbar auto-header">
       <div class="status-line"><strong>当前运行版</strong>${badge(info.state, state)}
-      <span>${info.task_count} 个任务</span>${badge("preview", "仅预览")}</div>
+      <span>${info.task_count} 个任务</span>${info.live_send ? badge("running", "发送通道已开启") : badge("preview", "发送通道关闭")}</div>
       ${active ? `<button class="${info.paused ? "secondary" : "danger"}" id="auto-pause">${info.paused ? "恢复自动化" : "暂停自动化"}</button>` : ""}
       ${details.length ? `<small>${esc(details.join(" · "))}</small>` : ""}
     </div>`;
@@ -74,6 +77,8 @@ const automationPage = (() => {
     const settings = `<div class="auto-settings">
       ${toggle("启用自动化", 'id="auto-enable"', config.enabled)}
       ${toggle("启用定时文字插件", 'data-plugin="scheduled_message"', textOn)}
+      ${toggle("允许正式发送", 'id="auto-live"', config.live_send)}
+      <small>还需开启 Agent 发送和任务正式模式。手动预览始终不发群消息。</small>
       <small>修改先写入草稿，发布后停启 Agent 生效。</small></div>`;
     const rows = entries
       .map(([id, task]) => {
@@ -107,6 +112,8 @@ const automationPage = (() => {
         <div><div class="status-line"><strong>${esc(id)}</strong>${badge(reason === "已启用" ? "running" : "stopped", reason)}</div>
           <small>${esc(pluginName(task.plugin))} · ${esc(schedule(task.trigger))}</small>
           <p>${esc(targets)}</p>
+          ${toggle("正式投递", 'data-live="' + esc(id) + '"', task.mode === "live")}
+          <small>运行版模式 · ${live?.mode === "live" ? "正式" : live ? "预览" : "未加载"}</small>
           ${context}
           ${task.plugin === builtin ? `<div class="auto-excerpt">${esc(task.options.text)}</div>` : ""}
           <small>运行版下次执行：${esc(time(live?.next_run_at))} ${error ? " · " + esc(error) : ""}</small>
@@ -140,8 +147,8 @@ const automationPage = (() => {
         const live = plugins.find((p) => p.plugin_id === id);
         const detail =
           id === builtin
-            ? "按固定间隔或每天指定时刻生成文字预览"
-            : "保留已有配置";
+            ? "按固定间隔或每天指定时刻预览或投递文字"
+            : "本机受信扩展，安装与授权由实例管理员维护";
         const version = live?.version || cfg.automation_plugins[id];
         return `<div class="provider-row"><div><strong>${esc(pluginName(id))}</strong> ${version ? badge("version", "v" + version) : ""}
         <small>${detail}</small><small>运行版：${esc(live?.error || (live?.enabled ? "已启用" : "未启用"))}</small></div>
@@ -184,7 +191,7 @@ const automationPage = (() => {
         return `<button class="auto-record" data-detail="${i}">
         <span><b>${esc(r.task_id)}</b> · ${esc(brief)}<small>${esc(time(r.created_at ?? r.started_at))}${duration}</small></span>
         <span class="auto-excerpt">${esc(note)}</span>
-        ${deliveries ? badge("preview", "仅预览") : badge(r.status, label)}</button>`;
+        ${deliveries ? badge(r.state, ({preview:"仅预览",pending:"待发送",sending:"发送中",sent:"已发送",uncertain:"结果未知",cancelled:"已取消",failed:"发送失败"})[r.state] || "未知") : badge(r.status, label)}</button>`;
       })
       .join("");
     return panel(
@@ -197,7 +204,7 @@ const automationPage = (() => {
     return rows
       .map(
         (r) =>
-          `<div class="bubble"><strong>${esc(groupName(r.group_id))}</strong><p>${esc(r.text)}</p></div>`,
+          `<div class="bubble"><strong>${esc(groupName(r.group_id))}</strong><p>${esc(r.text)}</p><small>${esc([r.kind === "image" ? "图片" : "文字", r.reason, r.message_id && "回执 " + r.message_id].filter(Boolean).join(" · "))}</small></div>`,
       )
       .join("");
   }
@@ -288,7 +295,7 @@ const automationPage = (() => {
           config.plugins[builtin] ??= { enabled: false };
           config.tasks[key] = {
             plugin: builtin,
-            mode: "preview",
+            mode: old?.mode || "preview",
             enabled: f.enabled.checked,
             groups: selected,
             trigger: next,
@@ -399,6 +406,10 @@ const automationPage = (() => {
     click("#auto-pause", (el) => operate(info.paused ? "resume" : "pause", el));
     bind("#auto-enable", "change", (el) =>
       update((c) => (c.enabled = el.checked)),
+    );
+    bind("#auto-live", "change", (el) => update((c) => (c.live_send = el.checked)));
+    bind("[data-live]", "change", (el) =>
+      update((c) => (c.tasks[el.dataset.live].mode = el.checked ? "live" : "preview")),
     );
     bind("[data-plugin]", "change", (el) =>
       update((c) => {

@@ -1,22 +1,20 @@
 # 自动化消息设计
 
-2026-12-19 · 宿主启停和文字预览接口已接入。进度和验收项见[开发任务清单](../tasklist.md#自动化消息)。后续接口、配置和目录见下文设计。
+开发版已接入定时任务、群快照、受信插件、模型预算、图片渲染和主动发送。生产开关默认关闭。[任务清单](../tasklist.md#自动化消息)记录验收范围。
 
-**插件决定什么内容值得发，任务配置决定发给谁、何时发，Qunbot 决定此刻能否发送并记录结果。** 自动化与对话 Agent 并行运行。自动化不伪造用户提问，不占用普通回答次数，也不另连 QQ 网关。
+## 主人指令
 
-## 当前实现状态（文字预览与群上下文）
+开启主人控制后，主人在任意可用群单独发送 `#暂停自动化` 即可停止本实例全部自动推送和新的自动化模型调用，普通问答继续工作。暂停期间插件可以继续收取数据，已开始写入的消息可能送达。发送 `#自动化状态` 检查状态，发送 `#恢复自动化` 恢复。暂停跨重启保留，恢复时跳过暂停期的推送。全局暂停仍有优先权。
 
-已完成的代码范围：
+安装卡片依赖可用 `uv sync --locked --extra cards`。Windows 需要本机 Edge，其他系统需要安装 Playwright Chromium。
 
-- `group_agent.automation` 提供稳定的数据模型、插件注册表、`AutomationHost`、独立 SQLite 存储和 `sdk` 公共导入面。
-- 支持 `interval` 与 `daily` 触发，同一任务串行，不同任务可并发。认领和推进下次执行时间共用一个事务。重启把遗留的 `running` 标为 `failed / Interrupted`，保留去重键。启动失败的插件单独清理，其他插件继续运行。
-- 内置 `scheduled_message` 插件只能生成 `preview` 投递，支持同一任务的多个明确目标群；插件不能越过任务授权提交其他群。
-- `plugins.wire_news` 已提供离线 JSON 回放器和规则筛选器。按 `since_id` 增量回放，按新闻 ID 去重。V2 采用群简介、长期兴趣和连续衰减的动态话题，取最强群级信号参与规则评分。强关联进入即时候选，屏蔽词直接排除。V1 评分和旧版摘要筛选保留作离线对照。
-- 已接入配置草稿、校验、差异、发布与回滚。离线宿主通过 `await host.start(settings.automation)` 读取快照，由调用方驱动 `run_due()`。回滚或删任务后，下次加载快照会停用旧任务，保留执行和预览记录。
+## 当前实现状态
 
-- Agent 启动时按已采用的配置创建预览调度器；关闭自动化时不创建库和后台任务。修改自动化配置需停启 Agent 后采用。模拟实例使用 `demo/automation/automation.sqlite3`，正式实例使用 `automation/automation.sqlite3`。停机备份包含已有自动化库。宿主错误只在自动化状态中报告，普通问答继续运行。
+插件选择内容，任务限定群与时间，宿主在提交和写入网关前复核权限。内置定时文字和本机安装的扩展共享调度、去重、限速与回执。管理台支持预览、暂停、投递状态和模型预算占用。模拟实例禁用外置代码和真实写入。
 
-已接入[管理台文字预览页面](ADMIN-UI.md#自动化消息)，支持任务编辑、插件开关、运行版预览、推送记录和运行日志。A7 支持获授权的插件读取群级快照。外部受信插件目录、主动发送、模型服务、图片渲染和真实电讯 API 仍待实现。
+- 同一任务串行，支持 daily 和 interval。手动预览不推进定时进度。发送关闭时正式任务记录 LiveDisabled，不把消息积压到下次启动。
+- 受信扩展可自行维持接收连接，通过间隔任务消费本地库存。通用事件触发、引用追问和在线安装未提供。
+- [自动化测试](../tests/unit/test_automation_live.py)覆盖双任务、发送开关、退群、撤权、过期、重启、模拟模型和预算。网关用 OneBot 和 Milky 的本地测试验证。
 
 ### 管理台接口
 
@@ -59,7 +57,37 @@
 
 自动化宿主与公共入口 `group_agent.automation.sdk` 位于 `src/group_agent/automation/`。内置插件随 Qunbot 分发，如定时文字示例。私有或独立发布的插件可集中安装在管理员指定的受信目录下，每个插件独立子目录。两类插件共用注册、任务配置、启停、权限、预览和投递机制。
 
-外置加载计划按清单实施。清单至少包含 `id`、`version`、`sdk_major`、`entrypoint`、能力声明、配置版本和所需模型角色。先读静态清单，检查路径越界、重复 ID、版本和授权，再导入已启用的代码。不能通过 WebUI 编辑导入路径或增加受信目录。
+### 本机安装扩展
+
+在实例的 automation/extensions/&lt;id&gt;/ 目录放置 plugin.toml 和 src/&lt;id&gt;/ 包。宿主只导入本机 automation/trusted.toml 列出、版本和能力一致、配置已开启且有启用任务的插件。包内使用相对导入。在 __init__.py 实现 create(installation)，返回的对象必须提供与清单对应的 PluginManifest。插件与 Qunbot 同进程，仅安装可信代码。
+
+示例清单
+
+~~~toml
+id = "example_feed"
+version = "1.0.0"
+sdk_major = 1
+config_version = 1
+entrypoint = "create"
+capabilities = ["groups.read", "models", "render"]
+roles = ["judge"]
+secrets = ["feed"]
+~~~
+
+本地授权示例
+
+~~~toml
+daily_cny = 0
+[plugins.example_feed]
+version = "1.0.0"
+capabilities = ["groups.read", "models", "render"]
+secrets = {feed = "EXAMPLE_FEED_KEY"}
+roles = {judge = "configured_model_alias"}
+model_groups = []
+daily_cny = 0
+~~~
+
+凭据名由实例凭据服务解析。角色值填已有的模型别名。启用模型需要两个正数日预算，目标还要同时列入 model_groups 和任务的 context_groups。在线预览也可能使用模型。渲染需要在 Qunbot 的 Python 环境安装 playwright，Windows 使用本机 Edge，其他系统需为 Playwright 安装 Chromium。缺少组件时卡片退回文字。安装后停启 Agent 采用。
 
 插件级配置保存共享连接参数和凭据引用；任务级配置保存触发、目标、模型别名、频次和业务选项。示意：
 
@@ -82,7 +110,7 @@ options = { text = "晚间活动即将开始。" }
 
 **当前配置规则：**
 
-- 全局、插件、任务的 `enabled` 默认均为 `false`，三者都开启才执行。当前只接受 `mode = "preview"` 和 `live_send = false`。任务必须声明非空、不重复的群列表。定时文字只接受 `options.text`，长度 1–12000，不能全为空白。
+- 全局、插件、任务的 `enabled` 默认均为 `false`，三者都开启才执行。默认只预览。正式任务需设置 mode 为 live，且 serve 和 automation 两个 live_send 开关都已开启。任务必须声明非空、不重复的群列表。定时文字只接受 `options.text`，长度 1–12000，不能全为空白。正式发送还受发送器 1500 字符限制。
 - 每日任务使用本地 `HH:MM`。默认 `Asia/Shanghai` 与对话时间、账单自然日统一按 UTC+8 换算；它与 `UTC` 都无需安装时区库。其他时区需本机有对应 IANA 数据。间隔任务可写 `trigger = { kind = "interval", every_seconds = 600 }`，可选 `start_at` 为 Unix 秒。
 - 启动前错过的时刻不补发。运行中允许轮询延迟，达到 60 秒或一个间隔（取较短者）即跳过，直接计算下个时刻。间隔任务保留原有节奏。
 - [ConfigService](../src/group_agent/config_service.py) 校验任务结构和内置插件选项。未声明插件的引用会被拒绝；已声明但未安装的插件保留配置，宿主标记 `MissingPlugin`。不含自动化配置的旧版本保持原摘要。配置差异隐藏群列表和任务选项，草稿与版本文件包含正文，勿填写密钥。
@@ -93,27 +121,15 @@ options = { text = "晚间活动即将开始。" }
 
 | 回调或服务 | 约定 |
 |---|---|
-| `start(ctx)` / `stop()` | 每个启用插件一次；连接由插件持有，通过 `ctx.spawn` 注册可取消的后台任务，停机释放资源 |
-| `execute(ctx, trigger)` | 每次触发一次，读取固定配置快照、获准目标及事件引用；不接收 `Store`、`Gateway`、`LiveAgent` 或完整 `Settings` |
-| `ctx.events.emit(key, ref)` | 常驻接收器提交业务事件引用；宿主匹配任务。插件保留未交接事件，重启能重放 |
-| `ctx.delivery.submit(target, content, dedup_key, expires_at, ref=None)` | `target` 必须来自本次授权集合；只接受校验后的文本或受管图片引用，返回意图 ID，不代表已发送 |
-| `ctx.storage` / `ctx.secrets` / `ctx.log` | 插件独立目录、已授权的凭据引用、带插件和执行标识的脱敏日志 |
-| `await ctx.groups.get_context(group_id)` | 只读本群授权快照，无数据返回 `None`，权限不足拒绝访问 |
-| `ctx.models` / `ctx.render` | 后续按声明提供模型和可选模板渲染 |
-| `resolve_reference(ctx, ref)` | 可选，只读解析已发消息关联材料，受同群、时效和内容长度限制 |
+| create(installation) | 仅外置包使用，提供 directory、bot_id、secrets 和 roles |
+| start(ctx) / stop() | 获取时钟并管理插件生命周期。由插件停止接收和释放业务库 |
+| execute(ctx) | 使用 ctx.task、ctx.execution、ctx.options、ctx.targets 和 ctx.available_since |
+| await ctx.delivery.submit(target=..., content=..., dedup_key=..., expires_at=...) | 到期时间为 Unix 秒。重复提交返回 None，排队成功不代表已送达 |
+| await ctx.groups.get_context(group_id) | 按群读取已授权快照 |
+| await ctx.models.generate(group, role, prompt, content) | 限本地授权角色。structured 另接收 JSON Schema，返回 JSON 字符串，插件负责业务校验 |
+| await ctx.render.card(html, text) | 返回已校验的 PNG 消息或文字降级内容 |
 
-例如，定时消息插件的全部业务逻辑可以缩成：
-
-```python
-async def execute(ctx, trigger):
-    for target in ctx.targets:
-        await ctx.delivery.submit(
-            target=target,
-            content=Text(ctx.options.text),
-            dedup_key=trigger.key,
-            expires_at=trigger.expires_at,
-        )
-```
+最小发送示例见[内置定时文字插件](../src/group_agent/automation/plugins/scheduled_message.py)。
 
 ### 运行规则
 
@@ -123,10 +139,9 @@ async def execute(ctx, trigger):
 
 ## 3. 发送边界与可靠性
 
-当前 [outbound 表](../src/group_agent/store.py) 要求 `reply_to`、`requester` 和文本，[LiveSender](../src/group_agent/live_send.py) 检查原提问、撤回与发送权限，[Milky](../src/group_agent/milky.py) 发送只接受引用加文本。主动消息单独建表和校验，不给回答表填虚构的提问者，也不放宽现有回答检查。
+1. **共享写入端。** [LiveSender](../src/group_agent/live_send.py) 持有唯一写入通道，主动消息由独立入口发送。OneBot 与 Milky 均接受无引用文字和 PNG。普通问答的原提问与撤回检查保持不变。
+2. **排队。** 有问答运行时暂缓自动化。复用账号及群的发送限速，只申请当前可用时隙。队列最多保留 64 条，默认有效期 120 秒，自定义期限最长为入队后 300 秒。插件可把静默起点作为到期时间。
 
-1. **只保留一个写入端。** 从 `LiveSender` 提取受控传输层或在其内部增加独立投递入口。问答和自动化只传各自队列的记录 ID。继续用[发送边界测试](../tests/unit/test_serve.py)验证插件、Agent、编排层均拿不到网关和授权对象。
-2. **统一排队。** 主人控制与问答先于自动化。复用 [SendRateLimiter](../src/group_agent/outbox.py) 的账号和群约束，自动化仅在即将发送时申请时隙，不提前占满未来配额。自动化跨插件共享每群上限和冷却，再叠加任务上限、静默时段和 TTL，取更严的规则。
 3. **两次校验。** 入队与等待结束、写帧前均核对当前账号、群成员状态、访问策略、显式授权、任务版本、暂停、发送开关、过期时间和内容。当前身份或目标不确定时拒发。发送端只接受约定的纯文本或受管图片，不接收原始协议段、任意路径、提及或外部图片地址。
 4. **两个协议分别验收。** 先验证无引用文本，再验证图片和回执 ID。某协议尚未支持的类型显示不可用，不能静默改用另一个网关。只在发送前明确失败时按策略降级为文字，结果不确定时不再发第二条。
 
@@ -138,23 +153,18 @@ async def execute(ctx, trigger):
 | 预览 `preview` | 仅使用明确授权的在线数据源；真实模型需另开付费许可并计费 | 禁止，单独记录预览决策 |
 | 正式 `live` | 只用任务已授权的能力 | 同时要求 `serve.live_send`、自动化总开关与发送开关、插件与任务启用、群显式授权及实时检查通过 |
 
-预览与正式隔离触发进度、去重和推送配额。切换为正式从启用时刻起算，不把预览记录转为待发。共享只读数据源时，接收游标与各任务消费位置分开。
-
 ### 持久化与状态机
 
-实例根下 `automation/automation.sqlite3` 保存任务进度、执行、投递、配额、引用索引和预算预留；`automation/plugins/<plugin_id>/` 保存业务库与可清理缓存。路径不跟随配置版本变化。宿主与插件各自维护迁移版本；升级前支持停机备份，配置回滚不回退发送历史或重新消费已发事件。
+实例的 automation/automation.sqlite3 保存进度、执行、投递、回执和模型预留。业务库位于 automation/data/&lt;plugin_id&gt;/，需独立备份。预览记录不会转为正式投递。任务 ID 和群内去重键应保持稳定，预览与正式共用同一任务的去重历史。
 
-- 触发唯一键：`(bot_id, task_id, mode, trigger_key)`；同一事件重放只补未完成目标。
-- 投递唯一键：`(bot_id, group_id, plugin_id, task_id, mode, dedup_key)`，由数据库唯一约束兜底。跨任务同一内容是否合并由插件提供额外的同群事件键，不把不同群互相去重。
-- `pending → sending → sent / failed / uncertain`。`pending` 也可转 `expired / cancelled / suppressed`。在同一事务中复核本地配额、占位并原子认领，只有成功认领者能写帧。已知未写出且可恢复的错误才允许在 TTL 内有限重试。
-- 发送中断、已写出后超时、进程启动时残留 `sending` 均记 `uncertain`，保留去重与额度占位，不自动重发。成功但无消息 ID 仍记已发，禁用该条引用关联。明确失败释放推送占位。
-- 有回执时用 `(bot_id, group_id, 本地规范消息 ID)` 关联 `plugin_id + ref`。引用时重新检查本群权限、删除、撤回、有效期和插件状态；材料不可用则走原有引用流程。不生成虚假的 `answered_by`。自己发送的内容标为自动化来源，避免被当作新兴趣证据。
+- 触发唯一键为任务 ID 与触发键。投递唯一键为任务 ID、群与业务去重键。
+- 投递记录和 dispatch 在同一事务写入。原子认领后以 claimed_at 表示发送中。回执记录平台消息 ID，发送成功缺少 ID 仍记已发。
+- PNG 和授权复核只在内存保存。重启取消无人认领的待发项，已认领且无结论的标记为 uncertain。失败与未知结果均不自动重发。
+- 引用追问的材料恢复留待后续接入。
 
 ## 4. 复用模型、上下文与渲染
 
-**模型。** 以 [LiveModel](../src/group_agent/models.py)、协议适配和已有凭据加载为基础，抽取 `ModelService.generate/structured`。插件声明本地角色及能力，管理员将角色绑定到已配置模型别名。检查结构化输出支持、超时、输出上限与思考档位。后台任务不走对话决策器，也不自行降级到昂贵的回答模型。客户端按配置及凭据版本管理，在途请求释放后再关闭旧客户端。先接自动化，保持现有问答与[记忆提炼](../src/group_agent/memory.py)的行为，后续按回归结果迁移。
-
-**费用。** [UsageLedger](../src/group_agent/usage.py) 的全局日累计会影响普通回答；自动化使用独立预算控制器，复用计价和 [AccountBook](../src/group_agent/billing.py)，不把自动化费用写进普通回答限额。沿用 `serve/replay/probe` 来源语义，另记工作负载、插件、任务、执行、角色和调用 ID。一次多群共享分析只记一次账，不按群重复结算。调用前按北京时间自然日原子预留自动化总额与插件额度，结算按实际用量冲销；重启核对遗留预留，未知费用保守占位。独立、有限的后台并发给正常问答留余量。超限时返回可识别原因，插件可改用本地规则或跳过。
+[模型服务](../src/group_agent/automation/inference.py) 复用 LiveModel、协议适配器、凭据和单价。后台并发为 1，每次调用结束关闭客户端。DeepSeek 的 OpenAI 兼容通道关闭思考。角色不自动降级到回答模型。按北京时间自然日预留自动化总额与插件额度，已知用量按实际结算，未知用量和重启遗留预留保守占位。启用账号账本时另写一条 serve 用量，任务标记含插件、角色和执行 ID。自动化不占用普通回答的日额度。
 
 ### A7 群上下文
 
@@ -196,11 +206,11 @@ async def execute(self, ctx):
 | 外置插件离线开发（已完成合成联调） | M0 的时间边界与 M7 合成快照；可与群认知开发并行 | 合成源分页、断线续拉、同 ID 去重、同事件合并；同批电讯在不同群产生不同候选，可追溯入选与屏蔽原因。 |
 | 群相关性回测 | M1 证据、M2 已确认简介、M5 话题、M7/A7 授权快照；单群与材料范围已确认 | 用同一批历史时点比较人工订阅、规则评分与可选模型复筛，统计误推、漏推、重复、每日数量、延迟和费用。 |
 | 常驻预览 | A1 受信加载、A6 事件与游标恢复、明确授权的供应方接入；付费复筛需 A4 | 先只记录候选，连续观察至少 3 天。模型和快照不可用时能降级，重启不重复，不触发网关。 |
-| 单群灰度 | A2 受控投递、A8 灰度检查、管理员确认群与时段；图片依赖 A5 | 按事件即时推送单条快讯，记录接收到投递的延迟。暂停、撤权、限额、静默和同事件冷却均在发送前复查。 |
+| 单群灰度 | A2 受控投递、A8 灰度检查、管理员确认群与时段；图片依赖 A5 | 按事件即时推送单条快讯，记录接收到投递的延迟。暂停、撤权、限额、静默与时效均在发送前复查。 |
 
 V2 先取命中话题的最高分。动态话题按热度乘 0.60，长期兴趣固定 0.40。同一实体、别名和多话题均不叠加。再加普通人工兴趣 0.10 和供应方重要度至多 0.10。规则强关联初值为 0.55。外置插件计划让明确订阅直接进入即时候选。屏蔽、时效、去重、限额和静默对所有候选生效。授权群缺少可用快照时只保留明确订阅或跳过，禁止跨群借用画像。
 
-回放默认每群滚动 60 分钟最多一条，同事件冷却 180 分钟，北京时间 00:00–08:00 静默。静默、暂停、限额拦截的消息不排队补发。断线恢复时按原始发布时间、启用时刻和有效期过滤。正式灰度参数另行确认。
+旧规则对照回放默认每群滚动 60 分钟最多一条，同事件冷却 180 分钟，北京时间 00:00–08:00 静默。静默、暂停、限额拦截的消息不排队补发。断线恢复时按原始发布时间、启用时刻和有效期过滤。正式灰度参数另行确认。
 
 ## 5. 管理与交付
 

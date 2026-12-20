@@ -1,4 +1,4 @@
-"""Automation host with preview-only delivery for A1."""
+"""Automation host with isolated previews and opt-in proactive delivery."""
 
 from __future__ import annotations
 
@@ -35,9 +35,15 @@ class DeliveryContext:
     _submit: Callable[..., Awaitable[DeliveryRecord | None]]
 
     async def submit(
-        self, *, target: str, content: DeliveryContent, dedup_key: str, reason: str | None = None
+        self,
+        *,
+        target: str,
+        content: DeliveryContent,
+        dedup_key: str,
+        reason: str | None = None,
+        expires_at: float | None = None,
     ) -> DeliveryRecord | None:
-        return await self._submit(target, content, dedup_key, reason)
+        return await self._submit(target, content, dedup_key, reason, expires_at)
 
 
 class GroupSource(Protocol):
@@ -61,6 +67,10 @@ class TaskContext:
     execution: ExecutionRecord
     delivery: DeliveryContext
     groups: GroupContext
+    models: object | None = None
+    render: object | None = None
+    available_since: float = 0
+    preview_of_live: bool = False
 
     @property
     def options(self):
@@ -80,7 +90,13 @@ class AutomationHost:
         clock: Callable[[], float] = time.time,
         allowed: Callable[[], bool] = lambda: True,
         group_source: GroupSource | None = None,
+        dispatch=None,
+        resources=None,
     ):
+        self.dispatch = dispatch
+        self.resources = resources
+        self.settings = None
+        self.restricted = set()
         self.store = store
         self.registry = registry or PluginRegistry()
         self.clock = clock
@@ -131,6 +147,22 @@ class AutomationHost:
         self, settings: AutomationSettings, permitted: Callable[[str], bool]
     ) -> None:
         """Apply revocations while a published configuration awaits maintenance."""
+        if self.settings:
+            for key, old in self.settings.tasks.items():
+                if (
+                    not settings.enabled
+                    or settings.tasks.get(key) != old
+                    or settings.plugins.get(old.plugin_id)
+                    != self.settings.plugins.get(old.plugin_id)
+                ):
+                    self.restricted.add(key)
+            if self.dispatch:
+                if not settings.enabled or not settings.live_send:
+                    self.dispatch.enabled = False
+                for key in self.settings.tasks:
+                    if not self.dispatch.enabled or key in self.restricted:
+                        self.dispatch.revoked.add(key)
+                        self.dispatch.cancel_waiting(key)
         for key, (plugin_id, groups) in self._grants.items():
             task = settings.tasks.get(key)
             plugin = settings.plugins.get(plugin_id)
@@ -172,6 +204,7 @@ class AutomationHost:
         async with self._lock:
             if self._running:
                 return
+            self.settings = settings
             self._started_at = self.clock()
             self.store.recover_interrupted()
             self.plugin_errors.clear()
@@ -239,9 +272,14 @@ class AutomationHost:
                 del self._active[task_id]
 
     async def _preview(self, task: TaskSpec) -> str:
+        was_live = task.mode == "live"
+        task = replace(task, mode="preview")
         execution = self.store.begin_manual(task.task_id)
-        await self._execute(task, execution)
+        await self._execute(task, execution, preview_of_live=was_live)
         return execution.execution_id
+
+    def skip_before(self, since):
+        self._started_at = max(self._started_at, since)
 
     async def run_due(self, *, now: float | None = None, not_before: float = 0) -> int:
         async with self._lock:
@@ -287,19 +325,38 @@ class AutomationHost:
         await self._execute(task, execution)
         return True
 
-    async def _execute(self, task: TaskSpec, execution: ExecutionRecord) -> None:
+    async def _execute(
+        self, task: TaskSpec, execution: ExecutionRecord, *, preview_of_live=False
+    ) -> None:
         if not self.allowed():
             self.store.finish_execution(execution.execution_id, "skipped", "Paused")
+            return
+        live = task.mode == "live"
+
+        def active():
+            return (
+                self._running
+                and self.allowed()
+                and (
+                    not live
+                    or (
+                        execution.scheduled_at >= self._started_at
+                        and self.settings
+                        and self.settings.live_send
+                        and self.dispatch
+                        and self.dispatch.enabled
+                        and task.task_id not in self.dispatch.revoked
+                    )
+                )
+            )
+
+        if not active():
+            self.store.finish_execution(execution.execution_id, "skipped", "LiveDisabled")
             return
         owner = asyncio.current_task()
 
         def check_execution(target):
-            if (
-                not self._running
-                or not self.allowed()
-                or asyncio.current_task() is not owner
-                or owner.cancelling()
-            ):
+            if not active() or asyncio.current_task() is not owner or owner.cancelling():
                 raise AutomationConfigError("operation outside the current execution")
             if target not in task.groups:
                 raise AutomationConfigError("target outside the task authorization")
@@ -347,7 +404,7 @@ class AutomationHost:
                 used[group_id] = (at, value)
             return value
 
-        async def submit(target, content, dedup_key, reason):
+        async def submit(target, content, dedup_key, reason, expires_at):
             check_execution(target)
             if target in used:
                 at, value = used[target]
@@ -358,8 +415,7 @@ class AutomationHost:
                 raise AutomationConfigError("delivery dedup_key must be nonempty")
             if not isinstance(content, DeliveryContent):
                 raise AutomationConfigError("invalid delivery content")
-            return self.store.submit_preview(
-                execution,
+            fields = dict(
                 group_id=target,
                 dedup_key=dedup_key,
                 kind=content.kind,
@@ -367,7 +423,60 @@ class AutomationHost:
                 reason=reason,
             )
 
-        ctx = TaskContext(task, execution, DeliveryContext(submit), GroupContext(read))
+            if not live:
+                return self.store.submit_preview(execution, **fields)
+            evidence = used.get(target)
+
+            async def guard():
+                if not active():
+                    return False
+                if evidence:
+                    at, value = evidence
+                    source = self.group_source
+                    scope = SnapshotScope(source.bot_id, target, f"{task.plugin_id}:{task.task_id}")
+                    try:
+                        current = await source.read(scope, at)
+                        if (
+                            select_snapshot(
+                                current,
+                                authorized=scope,
+                                requested_group=target,
+                                revision=value.revision,
+                                now=datetime.fromtimestamp(self.clock(), UTC),
+                            )
+                            != value
+                        ):
+                            return False
+                    except Exception:
+                        return False
+                return (
+                    active()
+                    and grant == self._grants.get(task.task_id)
+                    and execution.scheduled_at >= self._started_at
+                )
+
+            return self.dispatch.enqueue(execution, content, guard, expires_at, **fields)
+
+        async def check_model(target):
+            check_execution(target)
+            if target in used:
+                at, value = used[target]
+                if await read_at(target, at) != value:
+                    raise PermissionError("group context expired or changed")
+
+        models, render = (
+            self.resources(task, execution, check_model) if self.resources else (None, None)
+        )
+        ctx = TaskContext(
+            task,
+            execution,
+            DeliveryContext(submit),
+            GroupContext(read),
+            models,
+            render,
+            self._started_at,
+            preview_of_live,
+        )
         try:
             async with asyncio.timeout(30):
                 await plugin.execute(ctx)

@@ -133,6 +133,34 @@ class LiveSender:
         forbidden = {snap.bot_id, snap.owner_id or "", row["group_id"], row["requester"]}
         return final_text_check(text, forbidden)
 
+    def permits_automation(self, group: str, text: str) -> bool:
+        snap = self._access.snapshot
+        return bool(
+            self.enabled()
+            and not (self._paused and self._paused())
+            and group not in snap.blocked_groups | snap.collection_off_groups
+            and len(text) <= self.max_chars
+            and not final_text_check(text, {snap.bot_id, snap.owner_id or "", group})
+            and self._store.con.execute(
+                "SELECT 1 FROM received_groups WHERE bot_id=? AND group_id=? "
+                "AND enabled=1 AND membership='present'", (snap.bot_id, group)
+            ).fetchone()
+        )
+
+    async def proactive(self, group, text, png, guard):
+        import base64
+        if png is None:
+            part = {"type": "text", "data": {"text": text}}
+        else:
+            part = {"type":"image","data":{"file":"base64://" + base64.b64encode(png).decode("ascii")}}
+
+        async def recheck():
+            return await guard() and self.permits_automation(group, text)
+
+        if not self.permits_automation(group, text):
+            return SendResult("failed", None, "revoked")
+        return await self._channel.send_group_msg(group, [part], timeout=self.send_timeout, before_write=recheck)
+
     # -- one send ---------------------------------------------------------------------
     async def deliver(self, run_id: str) -> SendResult:
         row = self._store.outbound(run_id)

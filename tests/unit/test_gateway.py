@@ -418,3 +418,23 @@ def test_parse_event_kinds():
         "1",
     ) == NoticeEvent("group_increase", None, "2")
     assert parse_event({"post_type": "request", "self_id": 1}, "1") == IgnoredEvent("request")
+
+
+async def test_unquoted_delivery_and_final_guard():
+    ws = FakeWS(lambda request: ok(request,{"message_id":42}))
+    gateway,stop,task = await start([ws],answer_send=True)
+    try:
+        channel = gateway.answer_send_channel()
+        allowed = True
+        async def guard():
+            return allowed
+        for item in [{"type":"text","data":{"text":"notice"}},
+                     {"type":"image","data":{"file":"base64://YWJj"}}]:
+            result = await channel.send_group_msg("202",[item],before_write=guard)
+            assert result.message_id=="42"
+            assert ws.sent[-1]["params"]=={"group_id":202,"message":[item]}
+        allowed = False
+        result = await channel.send_group_msg("202",[item],before_write=guard)
+        assert result.status=="failed" and len(ws.sent)==2
+    finally:
+        await finish(stop,task)

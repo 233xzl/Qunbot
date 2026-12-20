@@ -117,7 +117,7 @@ async def test_plugin_cannot_submit_unauthorized_target(tmp_path: Path):
     store.close()
 
 
-def test_task_rejects_live_mode_and_empty_targets():
+def test_task_rejects_invalid_mode_and_empty_targets():
     with pytest.raises(AutomationConfigError):
         TaskSpec(
             task_id="x",
@@ -131,7 +131,7 @@ def test_task_rejects_live_mode_and_empty_targets():
             plugin_id="scheduled_message",
             groups=("g",),
             trigger=TriggerSpec(kind="interval", every_seconds=60),
-            mode="live",
+            mode="unknown",
         )
 
 

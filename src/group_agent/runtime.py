@@ -492,6 +492,14 @@ class RuntimeController:
                             )
 
                         automation.host.restrict_context(settings.automation, permitted)
+                        if getattr(automation, "dispatch", None) and (
+                            not settings.live_send
+                            or settings.bot_id != self.settings.bot_id
+                            or settings.blocked_groups - self.settings.blocked_groups
+                            or settings.collection.disabled_groups - self.settings.collection.disabled_groups
+                        ):
+                            automation.dispatch.enabled = False
+                            automation.dispatch.cancel_waiting()
                     return {"state": "pending_maintenance", **plan}
                 if session:
                     for prepared in agent.values():

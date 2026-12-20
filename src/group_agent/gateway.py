@@ -432,6 +432,12 @@ class OneBotGateway:
                     connection = self._connection
                     if not isinstance(connection, ReadOnlyActions):
                         raise GatewayDisconnected("not_connected")
+                    if action == SEND_ACTION and params:
+                        guard = params.pop("_before_write", None)
+                        if guard and not await guard():
+                            raise ActionRefused("revoked")
+                        if connection is not self._connection:
+                            raise GatewayDisconnected("not_connected")
                     echo = f"{self._echo_prefix}-{next(self._echo_counter)}"
                     future = asyncio.get_running_loop().create_future()
                     self._pending[echo] = future
@@ -621,9 +627,11 @@ class _GroupSendChannel:
     _grant: object
 
     async def send_group_msg(
-        self, group_id: str, segments: list[dict], *, timeout: float = 15.0
+        self, group_id: str, segments: list[dict], *, timeout: float = 15.0, before_write=None
     ) -> SendResult:
         params = {"group_id": _platform_id(group_id), "message": segments}
+        if before_write is not None:
+            params["_before_write"] = before_write
         progress: dict = {}
         try:
             data = await self._gateway._request(SEND_ACTION, params, timeout, self._grant, progress)

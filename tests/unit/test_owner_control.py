@@ -615,3 +615,36 @@ def test_serve_pause_resume_sequence_and_summary(tmp_path):
     kinds = [r["kind"] for r in store.con.execute("SELECT kind FROM outbound ORDER BY rowid")]
     assert kinds.count("owner_control") == 2
     store.close()
+
+
+def test_owner_automation_pause_independent_and_durable(tmp_path):
+    from group_agent.automation.service import AutomationService
+    from group_agent.automation.store import AutomationStore
+
+    async def main():
+        h = CH()
+        service = AutomationService(h.orch.settings.automation,tmp_path/"auto.db",h.state,
+                                    asyncio.Event(),lambda _:None)
+        await service.start()
+        try:
+            h.control.automation=lambda:service
+            h.feed(cmd("not-owner","#暂停自动化",user="U1"))
+            assert not service.paused
+            h.feed(cmd("c1","#暂停自动化"))
+            assert service.paused and not h.state.paused
+            h.feed(cmd("c2","#自动化状态"))
+            await h.settle()
+            assert "自动化已暂停" in h.outbound()[-1]["text"]
+            with_db=AutomationStore(service.path)
+            assert with_db.paused()
+            with_db.close()
+            h.feed(cmd("c3","#恢复自动化"))
+            h.feed(cmd("c1","#暂停自动化"))
+            await h.settle()
+            assert not service.paused and not h.state.paused
+            assert service.store.con.execute("select count(*) from owner_commands").fetchone()[0]==3
+            assert not h.runs()
+        finally:
+            await service.aclose()
+
+    virtual(main)

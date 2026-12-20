@@ -118,13 +118,13 @@ async def test_missing_plugin_preserved_and_isolated(tmp_path):
 @pytest.mark.parametrize(
     "key, value",
     [
-        ("live_send", True),
+        ("live_send", "yes"),
         ("enabled", "false"),
         ("plugins.scheduled_message.enabled", 1),
         ("plugins.scheduled_message.entrypoint", "some.module"),
         ("tasks.notice.plugin", "undeclared"),
         ("tasks.notice.enabled", 1),
-        ("tasks.notice.mode", "live"),
+        ("tasks.notice.mode", "invalid"),
         ("tasks.notice.groups", []),
         ("tasks.notice.groups", "group"),
         ("tasks.notice.groups", ["group", "group"]),

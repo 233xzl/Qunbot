@@ -49,11 +49,19 @@ def automation_router(controller):
         return {
             "state": state,
             "enabled": config.enabled,
-            "live_send": False,
+            "live_send": bool(
+                service
+                and service.dispatch
+                and service.dispatch.enabled
+                and controller.session.settings.live_send
+            ),
             "paused": bool(service and service.paused),
             "agent_paused": bool(controller.session and controller.session.pause.paused),
             "error": service.error if service else None,
             "task_count": len(config.tasks),
+            "model_usage": service.extensions.pool.today()
+            if (service and service.store and service.extensions and service.extensions.pool)
+            else None,
         }
 
     @router.get("/plugins")
@@ -61,7 +69,9 @@ def automation_router(controller):
         service = runtime()
         host = service.host if service else None
         versions = {m.plugin_id: m.version for m in host.registry.manifests()} if host else {}
-        capabilities = {m.plugin_id: m.capabilities for m in host.registry.manifests()} if host else {}
+        capabilities = (
+            {m.plugin_id: m.capabilities for m in host.registry.manifests()} if host else {}
+        )
         configured = controller.settings.automation.plugins
         return [
             {
@@ -93,7 +103,9 @@ def automation_router(controller):
                     "enabled": task.enabled,
                     "mode": task.mode,
                     "groups": task.groups,
-                    "context_groups": service.host.context_groups(key) if service and service.host else (),
+                    "context_groups": service.host.context_groups(key)
+                    if service and service.host
+                    else (),
                     "trigger": asdict(task.trigger),
                     "next_run_at": row["next_run_at"] if row and not error else None,
                     "error": error,
@@ -120,7 +132,23 @@ def automation_router(controller):
                 sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)
             ) as con:
                 con.row_factory = sqlite3.Row
-                return [dict(row) for row in con.execute(sql, (*params, limit, offset))]
+                rows = [dict(row) for row in con.execute(sql, (*params, limit, offset))]
+                if (
+                    table == "deliveries"
+                    and con.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+                    ).fetchone()
+                ):
+                    for row in rows:
+                        receipt = con.execute(
+                            "SELECT message_id,claimed_at,finished_at FROM dispatch WHERE delivery_id=?",
+                            (row["delivery_id"],),
+                        ).fetchone()
+                        if receipt:
+                            row.update(dict(receipt))
+                            if row["state"] == "pending" and row["claimed_at"] is not None:
+                                row["state"] = "sending"
+                return rows
         except sqlite3.Error:
             raise HTTPException(503, "自动化历史记录暂不可用") from None
 

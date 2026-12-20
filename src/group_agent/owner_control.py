@@ -6,7 +6,7 @@ v10) and is loaded at start.
 
 Recognition (`parse_control`, `OwnerControl.classify`, checked on event metadata only): a
 group message in any group the bot is in, from the configured owner id, whose top-level
-text without whitespace is exactly `#暂停`, `#恢复` or `#状态` (half-width `#`), with or
+text without whitespace is an exact key in COMMANDS (half-width `#`), with or
 without a mention of the bot and nothing else (no quote, no image, no other mention, no
 @all). Anyone else sending the same text is an ordinary message: no effect, no notice.
 Intake stores a recognised command flagged `kind='owner_command'`: never a
@@ -24,7 +24,7 @@ Paused state:
   (`Orchestrator.cancel_replies`); a frame already being written finishes and is recorded;
 - `#恢复` clears the flag; nothing queued during the pause is answered afterwards.
 
-Every command is recorded once per command message (`control_events`: time, group, action,
+Each global command is recorded once per command message (`control_events`: time, group, action,
 effect) and the state change is written in the same transaction (`Store.apply_control`), so a
 redelivered event cannot apply twice. A command whose platform time is older than
 `STALE_SECONDS` is recorded as `stale` and changes nothing.
@@ -58,7 +58,12 @@ from .contracts import Message
 from .store import Store
 from .policy import COST_DEGRADED, COST_REJECTED
 
-COMMANDS = {"#暂停": "pause", "#恢复": "resume", "#状态": "status"}
+AUTOMATION_COMMANDS = {
+    "#暂停自动化": "automation_pause",
+    "#恢复自动化": "automation_resume",
+    "#自动化状态": "automation_status",
+}
+COMMANDS = {"#暂停": "pause", "#恢复": "resume", "#状态": "status", **AUTOMATION_COMMANDS}
 KIND = "owner_control"
 PAUSE_TEXT = "已暂停：新版不再回复，消息照常记录。发送 #恢复 继续。"
 RESUME_TEXT = "已恢复回复。"
@@ -113,6 +118,7 @@ class OwnerControl:
         rate: Any = None,
         status_info: Callable[[], dict] = lambda: {},
         group_status: Callable[[str, float], str] | None = None,
+        automation: Callable[[], Any] = lambda: None,
         clock: Callable[[], float] = time.time,
         stale_seconds: float = STALE_SECONDS,
         log: Callable[[str], None] = lambda _: None,
@@ -123,6 +129,7 @@ class OwnerControl:
         self.store, self.access, self.state = store, access, state
         self.cancel_replies, self.deliver, self.rate = cancel_replies, deliver, rate
         self.group_status = group_status
+        self.automation = automation
         self.status_info, self.clock, self.stale_seconds, self.log = (
             status_info,
             clock,
@@ -158,9 +165,23 @@ class OwnerControl:
         now = self.clock()
         platform_time = self._platform_time(result.seq)
         stale = platform_time is not None and now - platform_time > self.stale_seconds
-        effect = self.apply(
-            action, message.bot_id, message.group_id, message.message_id, apply=not stale
-        )
+        is_auto = action in AUTOMATION_COMMANDS.values()
+        if is_auto:
+            if stale:
+                return "stale"
+            service = self.automation()
+            if not service or not service.store or service.error:
+                effect = "automation_unavailable"
+            else:
+                try:
+                    effect = service.owner_command(action, message)
+                except Exception as exc:
+                    self.log(f"automation control failed: {type(exc).__name__}")
+                    effect = "automation_error"
+        else:
+            effect = self.apply(
+                action, message.bot_id, message.group_id, message.message_id, apply=not stale
+            )
         if effect is None:
             self.counts["duplicate"] += 1
             return None
@@ -170,7 +191,16 @@ class OwnerControl:
         self.log(f"owner control: {action} -> {effect}")
         if effect != "stale":
             # The text is fixed now, at the state this command produced.
-            text = self.text_for(effect)
+            if is_auto:
+                text = {
+                    "automation_paused": "自动化已暂停，普通问答不受影响。发送 #恢复自动化 继续。",
+                    "automation_running": "自动化运行中。发送 #暂停自动化 停止自动推送。",
+                    "automation_global_pause": "自动化独立暂停已解除，Agent 仍处于全局暂停。",
+                    "automation_unavailable": "自动化未启用或服务不可用。",
+                    "automation_error": "操作未确认，请检查管理台的自动化状态。",
+                }[effect]
+            else:
+                text = self.text_for(effect)
             if action == "status" and self.group_status is not None:
                 text += "\n" + self.group_status(message.group_id, now)
             task = asyncio.get_running_loop().create_task(self._confirm(message, text))

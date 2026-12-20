@@ -1,4 +1,4 @@
-"""Parse preview settings without starting plugins or opening any stores."""
+"""Parse automation settings without starting plugins or opening any stores."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -39,8 +39,7 @@ def parse_automation(data) -> AutomationSettings:
     from ..config_service import freeze
 
     _table(data, "automation", {"enabled", "live_send", "plugins", "tasks"})
-    if _flag(data, "automation", "live_send"):
-        raise AutomationConfigError("automation.live_send: only preview is supported")
+    live_send = _flag(data, "automation", "live_send")
     plugins = {}
     for name, plugin in _table(data.get("plugins", {}), "automation.plugins").items():
         _validate_identifier(name, "automation.plugins identifier")
@@ -90,5 +89,5 @@ def parse_automation(data) -> AutomationSettings:
             raise AutomationConfigError(f"{path}: invalid trigger or non-JSON options") from None
         tasks[name] = task
     return AutomationSettings(
-        enabled=_flag(data, "automation"), plugins=freeze(plugins), tasks=freeze(tasks)
+        enabled=_flag(data, "automation"), live_send=live_send, plugins=freeze(plugins), tasks=freeze(tasks)
     )

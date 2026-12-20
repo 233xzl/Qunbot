@@ -544,6 +544,7 @@ async def _run_serve(
         deliver=holder["live"].deliver if holder["live"] is not None else None,
         rate=orchestrator.rate,
         status_info=status_info,
+        automation=lambda: session.automation,
         group_status=lambda group, now: orchestrator.admission_window(group, now).status_text(),
         log=log,
     )
@@ -580,6 +581,12 @@ async def _run_serve(
             settings.automation, database_path(settings.config_store, db_path, offline),
             pause, stop, log,
             group_source=ArchiveGroupSource(db_path, memory_store, lambda: orchestrator.settings),
+            sender=None if offline else holder["live"],
+            rate=orchestrator.rate,
+            busy=lambda: bool(orchestrator.active),
+            runtime_settings=None if offline else lambda: session.settings,
+            models_allowed=not (dry_models or offline),
+            account=book,
         )
         stack.push_async_callback(session.automation.aclose)
         await session.automation.start()

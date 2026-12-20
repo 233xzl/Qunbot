@@ -16,7 +16,7 @@ class AutomationConfigError(ValueError):
     """A plugin, task, trigger, or delivery violates the automation contract."""
 
 
-DeliveryKind = Literal["text"]
+DeliveryKind = Literal["text", "image"]
 TaskMode = Literal["preview", "live"]
 TriggerKind = Literal["interval", "daily"]
 _IDENTIFIER = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
@@ -139,8 +139,6 @@ class TaskSpec:
             raise AutomationConfigError("task options must be an object")
         if self.mode not in ("preview", "live"):
             raise AutomationConfigError("task mode must be preview or live")
-        if self.mode == "live":
-            raise AutomationConfigError("live delivery is not implemented in A1")
 
     def options_json(self) -> str:
         return json.dumps(
@@ -153,9 +151,15 @@ class DeliveryContent:
     kind: DeliveryKind
     text: str
 
+    png: bytes | None = field(default=None, repr=False)
+
     def __post_init__(self) -> None:
-        if self.kind != "text":
-            raise AutomationConfigError("A1 only supports text delivery")
+        if self.kind == "image":
+            from .render import validate_png
+
+            validate_png(self.png)
+        elif self.kind != "text" or self.png is not None:
+            raise AutomationConfigError("invalid delivery content")
         if not isinstance(self.text, str) or not self.text.strip():
             raise AutomationConfigError("delivery text must be nonempty")
         if len(self.text) > 12000:

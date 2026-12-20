@@ -18,6 +18,11 @@ CREATE TABLE IF NOT EXISTS control (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     paused INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS owner_commands (
+    bot_id TEXT NOT NULL, group_id TEXT NOT NULL, message_id TEXT NOT NULL,
+    action TEXT NOT NULL, created_at REAL NOT NULL,
+    PRIMARY KEY(bot_id,group_id,message_id)
+);
 CREATE TABLE IF NOT EXISTS plugins (
     plugin_id TEXT PRIMARY KEY,
     version TEXT NOT NULL,
@@ -61,6 +66,14 @@ CREATE TABLE IF NOT EXISTS deliveries (
     created_at REAL NOT NULL,
     UNIQUE(task_id, group_id, dedup_key)
 );
+CREATE TABLE IF NOT EXISTS dispatch (
+    delivery_id TEXT PRIMARY KEY REFERENCES deliveries(delivery_id),
+    expires_at REAL NOT NULL,
+    claimed_at REAL,
+    finished_at REAL,
+    message_id TEXT
+);
+CREATE INDEX IF NOT EXISTS dispatch_open ON dispatch(finished_at) WHERE finished_at IS NULL;
 CREATE INDEX IF NOT EXISTS executions_task_schedule ON executions(task_id, scheduled_at);
 CREATE INDEX IF NOT EXISTS deliveries_task_created ON deliveries(task_id, created_at);
 CREATE INDEX IF NOT EXISTS deliveries_by_execution ON deliveries(execution_id);
@@ -162,6 +175,15 @@ class AutomationStore:
         return self.con.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
 
     def recover_interrupted(self) -> None:
+        for row in list(
+            self.con.execute(
+                "SELECT delivery_id,claimed_at FROM deliveries LEFT JOIN dispatch USING(delivery_id) "
+                "WHERE state='pending'"
+            )
+        ):
+            self.finish_delivery(
+                row[0], "uncertain" if row[1] is not None else "cancelled", "Interrupted"
+            )
         # One host owns the instance database. Preserve keys and any recorded previews.
         self.con.execute(
             """UPDATE executions SET status='failed', ended_at=?, error='Interrupted'
@@ -200,7 +222,7 @@ class AutomationStore:
             (self.clock(), status, error, execution_id),
         )
 
-    def submit_preview(
+    def submit(
         self,
         execution: ExecutionRecord,
         *,
@@ -209,12 +231,14 @@ class AutomationStore:
         kind: str,
         text: str,
         reason: str | None,
+        expires_at: float | None = None,
     ) -> DeliveryRecord | None:
         delivery_id = uuid4().hex
+        state = "pending" if expires_at is not None else "preview"
         inserted = self.con.execute(
             """INSERT INTO deliveries(delivery_id,execution_id,task_id,group_id,dedup_key,
                                            kind,text,state,reason,created_at)
-                   VALUES(?,?,?,?,?,?,?,'preview',?,?)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(task_id,group_id,dedup_key) DO NOTHING""",
             (
                 delivery_id,
@@ -224,12 +248,18 @@ class AutomationStore:
                 dedup_key,
                 kind,
                 text,
+                state,
                 reason,
                 self.clock(),
             ),
         )
         if not inserted.rowcount:
             return None
+        if expires_at is not None:
+            self.con.execute(
+                "INSERT INTO dispatch(delivery_id,expires_at) VALUES(?,?)",
+                (delivery_id, expires_at),
+            )
         return DeliveryRecord(
             delivery_id,
             execution.execution_id,
@@ -238,9 +268,26 @@ class AutomationStore:
             dedup_key,
             kind,
             text,
-            "preview",
+            state,
             reason,
         )
+
+    def submit_preview(self, execution, **kwargs):
+        return self.submit(execution, **kwargs)
+
+    def finish_delivery(self, key, state, reason=None, message_id=None):
+        with self.con:
+            self.con.execute("BEGIN IMMEDIATE")
+            self.con.execute(
+                "UPDATE deliveries SET state=?,reason=coalesce(?,reason) "
+                "WHERE delivery_id=? AND state='pending'",
+                (state, reason, key),
+            )
+            self.con.execute(
+                "UPDATE dispatch SET finished_at=?, message_id=? "
+                "WHERE delivery_id=? AND finished_at IS NULL",
+                (self.clock(), message_id, key),
+            )
 
     def executions(self, task_id: str | None = None) -> list[sqlite3.Row]:
         if task_id is None:
