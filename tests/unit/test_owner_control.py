@@ -124,6 +124,19 @@ class CH:
 # -- recognition --------------------------------------------------------------------------
 
 
+def test_restart_retires_unclaimed_command_without_resending(tmp_path):
+    store = Store(tmp_path / "control.db")
+    try:
+        command = at_text("#状态")
+        store.outbound_enqueue("control:G1:x", "owner_control", command, "ok", BASE, mode="live_send")
+        store.interrupt_active_runs(BASE + 1)
+        row = store.outbound("control:G1:x")
+        assert (row["state"], row["error_kind"]) == ("failed", "interrupted")
+        assert not store.claim_outbound("control:G1:x", ("owner_control",))
+    finally:
+        store.close()
+
+
 def test_parse_control_exact_text_only():
     assert parse_control(at_text("#暂停")) == "pause"
     assert parse_control(at_text(" #恢复 \n")) == "resume"

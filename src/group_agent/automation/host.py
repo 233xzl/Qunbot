@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 import json
 import time
@@ -71,6 +71,7 @@ class TaskContext:
     render: object | None = None
     available_since: float = 0
     preview_of_live: bool = False
+    target_since: dict[str, float] = field(default_factory=dict)
 
     @property
     def options(self):
@@ -102,6 +103,7 @@ class AutomationHost:
         self.clock = clock
         self.allowed = allowed
         self.group_source = group_source
+        self.access_stamp = None
         # Grants come only from the active configuration, never from persisted job history.
         self._grants: dict[str, tuple[str, tuple[str, ...]]] = {}
         self.plugin_errors: dict[str, str] = {}
@@ -354,17 +356,41 @@ class AutomationHost:
             self.store.finish_execution(execution.execution_id, "skipped", "LiveDisabled")
             return
         owner = asyncio.current_task()
+        original = task
+        stamps = {}
+        if self.access_stamp:
+            stamps = {gid: self.access_stamp(original, gid) for gid in original.groups}
+            targets = tuple(gid for gid in original.groups if stamps[gid] is not None)
+            if not targets:
+                self.store.finish_execution(execution.execution_id, "skipped", "MissingGrant")
+                return
+            task = replace(
+                task,
+                groups=targets,
+                context_groups=tuple(g for g in task.context_groups if g in targets),
+            )
+
+        def unchanged(target):
+            return not self.access_stamp or (
+                stamps.get(target) is not None
+                and self.access_stamp(original, target) == stamps[target]
+            )
 
         def check_execution(target):
             if not active() or asyncio.current_task() is not owner or owner.cancelling():
                 raise AutomationConfigError("operation outside the current execution")
-            if target not in task.groups:
+            if target not in task.groups or not unchanged(target):
                 raise AutomationConfigError("target outside the task authorization")
 
         plugin = self.registry.get(task.plugin_id)
         grant = self._grants.get(task.task_id)
         if grant and grant[0] == task.plugin_id:
-            task = replace(task, context_groups=self.context_groups(task.task_id))
+            task = replace(
+                task,
+                context_groups=tuple(
+                    g for g in self.context_groups(task.task_id) if g in task.groups
+                ),
+            )
         used: dict[str, tuple[float, Snapshot]] = {}
 
         def authorize(group_id):
@@ -428,7 +454,7 @@ class AutomationHost:
             evidence = used.get(target)
 
             async def guard():
-                if not active():
+                if not active() or not unchanged(target):
                     return False
                 if evidence:
                     at, value = evidence
@@ -451,6 +477,7 @@ class AutomationHost:
                         return False
                 return (
                     active()
+                    and unchanged(target)
                     and grant == self._grants.get(task.task_id)
                     and execution.scheduled_at >= self._started_at
                 )
@@ -476,6 +503,7 @@ class AutomationHost:
             render,
             self._started_at,
             preview_of_live,
+            {g: max(self._started_at, stamps.get(g, (0, 0))[1]) for g in task.groups},
         )
         try:
             async with asyncio.timeout(30):

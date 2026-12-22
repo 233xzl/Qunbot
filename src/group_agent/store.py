@@ -996,6 +996,11 @@ class Store:
                 "'pending' AND run_id IN (SELECT run_id FROM runs WHERE state IN"
                 " ('queued','running'))"
             )
+            # Owner confirmations have no runs row. A previous process's rate wait is gone.
+            self.con.execute(
+                "UPDATE outbound SET state='failed', error_kind='interrupted' "
+                "WHERE kind='owner_control' AND state='pending'"
+            )
             # A frame may have been written before the process ended: never resend (RUN-12).
             self.con.execute(
                 "UPDATE outbound SET state='uncertain', error_kind='interrupted'"

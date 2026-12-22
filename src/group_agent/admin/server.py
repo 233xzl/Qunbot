@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from .. import received_groups
+from ..automation.forms import catalog, validate_forms
 from ..config import ConfigError, MODELS_SCALARS, _models, load_gateway_credentials
 from ..config_service import ConfigService, load_bundle, materialize, schema
 from ..credentials import prepare_provider_keys
@@ -187,6 +188,10 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
             "draft_revision": draft.revision if draft_path.is_file() else None,
             "published_revision": service.status()["revision"],
             "schema": schema(),
+            "automation_forms": {
+                name: form.model_dump() if form else None
+                for name, form in catalog(automation_path(controller).parent).items()
+            },
             "automation_plugins": {
                 ScheduledMessagePlugin.manifest.plugin_id: ScheduledMessagePlugin.manifest.version,
             },
@@ -213,6 +218,7 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
         # Called after structural validation, both on save and on publication.
         # Stale historical targets must not block unrelated edits or disabling a task.
         config = data.get("automation", {})
+        validate_forms(automation_path(controller).parent, config)
         targets = set()
         for key, task in config.get("tasks", {}).items():
             old = previous.automation.tasks.get(key)

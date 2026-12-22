@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Query
 from ..automation.models import AutomationConfigError
 from ..automation.service import database_path
 from ..config import ConfigError
+from .automation_panels import GrantChange, panel, permission_overview, task_form
 
 
 def automation_path(controller):
@@ -99,6 +100,9 @@ def automation_router(controller):
             result.append(
                 {
                     "task_id": key,
+                    "access_issues": permission_overview(service, task)
+                    if service and service.host and not service.error
+                    else {},
                     "plugin_id": task.plugin_id,
                     "enabled": task.enabled,
                     "mode": task.mode,
@@ -185,6 +189,22 @@ def automation_router(controller):
             "execution": records[0],
             "deliveries": history("deliveries", None, len(task.groups), 0, execution_id),
         }
+
+    @router.get("/tasks/{task_id}/panel")
+    async def task_panel(task_id: str, group: str):
+        async with controller.lock:
+            return await panel(require_runtime(), task_id, group)
+
+    @router.post("/tasks/{task_id}/access")
+    async def set_access(task_id: str, change: GrantChange):
+        async with controller.lock:
+            service = require_runtime()
+            task, _ = task_form(service, task_id)
+            if change.plugin != task.plugin_id or controller.options.get("offline", False):
+                raise ConfigError("插件不匹配或模拟实例不可授权")
+            return await service.extensions.access.change(
+                task, change.group, **change.model_dump(exclude={"plugin", "group"})
+            )
 
     @router.post("/pause")
     async def pause():

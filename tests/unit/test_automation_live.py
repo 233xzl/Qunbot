@@ -3,6 +3,7 @@
 from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
+import asyncio
 import io
 
 import pytest
@@ -132,6 +133,42 @@ async def test_lifecycle(tmp_path, case):
             assert db.con.execute("SELECT message_id FROM dispatch").fetchone()[0] == "42"
             assert channel.frames == [("g", [{"type": "text", "data": {"text": "hello"}}])]
         await host.stop()
+
+
+async def test_proactive_send_shares_loop_clock_with_replies_and_owner_commands(tmp_path):
+    wall = [1_800_000_000.0]
+    loop = asyncio.get_running_loop()
+    with closing(AutomationStore(tmp_path / "auto.db", clock=lambda: wall[0])) as db:
+        channel = Channel()
+        with closing(Store()) as chat:
+            observe(chat.con, "bot", "g", wall[0])
+            sender = LiveSender(channel, chat, AccessPolicy(AccessSnapshot("bot", "owner")))
+            rate = SendRateLimiter()
+            dispatch = Dispatch(db, sender, rate, lambda: False)
+            host = AutomationHost(db, clock=lambda: wall[0], dispatch=dispatch)
+            host.register_plugin(ScheduledMessagePlugin())
+            await host.start(settings())
+            try:
+                wall[0] += 10
+                await host.run_due()
+                before = loop.time()
+                await dispatch.drain()
+                after = loop.time()
+                assert len(channel.frames) == 1
+                assert before <= rate.by_group["g"][0] <= after
+                gap = rate.limits.group_min_interval_seconds
+                reply = rate.reserve("g", after)
+                assert before + gap <= reply <= after + gap
+                assert rate.reserve("g", after) == reply + gap
+                assert rate.reserve("other", after) == after
+                # A wall-clock jump must not let a second push cut in front of a reply.
+                wall[0] += 10
+                await host.run_due()
+                await dispatch.drain()
+                assert dispatch.pending and len(channel.frames) == 1
+                assert len(rate.by_group["g"]) == 3
+            finally:
+                await host.stop()
 
 
 def test_image_contract():

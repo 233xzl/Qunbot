@@ -119,6 +119,16 @@ async def lab(tmp_path):
             await env.host.stop()
 
 
+async def test_grant_policy_checks_membership_without_reading_content(lab):
+    scope=SnapshotScope("BOT","G1","reader:read")
+    with pytest.raises(PermissionError):
+        await lab.source.check_policy(scope)
+    lab.burst()
+    await lab.source.check_policy(scope)
+    with pytest.raises(PermissionError):
+        await lab.source.check_policy(SnapshotScope("BOT","G2","reader:read"))
+
+
 async def test_empty_authorized_group_no_implicit_index(lab):
     lab.burst()
     assert (await lab.preview())["status"] == "succeeded"
@@ -126,6 +136,35 @@ async def test_empty_authorized_group_no_implicit_index(lab):
     assert not lab.store.con.execute(
         "SELECT 1 FROM sqlite_master WHERE name='archive_evidence'"
     ).fetchone()
+
+
+async def test_explicit_single_profile_scope(lab, tmp_path):
+    lab.prepare()
+    lab.memory.upsert_group_profile("G1", summary="工具", manual_notes="秘密", source="manual")
+    grant = dict(bot="BOT", group="G1", purpose="reader:read")
+    lab.source.allow_summaries([grant])
+    await lab.preview()
+    snap = lab.plugin.calls[-1]
+    assert snap.group_summary == "工具"
+    assert not snap.dynamic_topics and not snap.long_term_topics
+    assert "秘密" not in snap.model_dump_json()
+    other = await lab.source.read(SnapshotScope("BOT", "G1", "another:task"), NOW)
+    assert not other.value.group_summary
+    lab.memory.upsert_group_profile("G1", summary="新版", source="manual")
+    await lab.preview()
+    assert lab.plugin.calls[-1].group_summary == "新版"
+    seed(lab.store.con, "BOT", NOW)
+    sample = lab.review.prepare(NOW, tmp_path)
+    ident = lab.review.propose(sample, NOW)
+    lab.review.decide(ident, "approve", NOW, "已审核")
+    await lab.preview()
+    assert lab.plugin.calls[-1] is None
+    lab.review.decide(ident, "share", NOW)
+    await lab.preview()
+    assert lab.plugin.calls[-1].group_summary == "已审核"
+    lab.review.decide(ident, "unshare", NOW)
+    await lab.preview()
+    assert lab.plugin.calls[-1] is None
 
 
 async def test_shared_summary_version_and_privacy(lab, tmp_path):

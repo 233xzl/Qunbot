@@ -87,9 +87,9 @@ model_groups = []
 daily_cny = 0
 ~~~
 
-凭据名由实例凭据服务解析。角色值填已有的模型别名。启用模型需要两个正数日预算，目标还要同时列入 model_groups 和任务的 context_groups。在线预览也可能使用模型。渲染需要在 Qunbot 的 Python 环境安装 playwright，Windows 使用本机 Edge，其他系统需为 Playwright 安装 Chromium。缺少组件时卡片退回文字。安装后停启 Agent 采用。
+凭据名由实例凭据服务解析。角色值填已有的模型别名。启用模型需要两个正数日预算，目标还要加入任务的 `context_groups` 并取得模型许可。首次许可沿用本机 `model_groups`，支持授权面板的插件可逐群确认。在线预览也可能使用模型。渲染需要在 Qunbot 的 Python 环境安装 playwright，Windows 使用本机 Edge，其他系统需为 Playwright 安装 Chromium。缺少组件时卡片退回文字。安装后停启 Agent 采用。
 
-插件级配置保存共享连接参数和凭据引用；任务级配置保存触发、目标、模型别名、频次和业务选项。示意：
+插件级配置保存共享连接参数、模型绑定和凭据引用。任务级配置保存触发、目标、频次和业务选项。
 
 ```toml
 [automation]
@@ -115,7 +115,97 @@ options = { text = "晚间活动即将开始。" }
 - 启动前错过的时刻不补发。运行中允许轮询延迟，达到 60 秒或一个间隔（取较短者）即跳过，直接计算下个时刻。间隔任务保留原有节奏。
 - [ConfigService](../src/group_agent/config_service.py) 校验任务结构和内置插件选项。未声明插件的引用会被拒绝；已声明但未安装的插件保留配置，宿主标记 `MissingPlugin`。不含自动化配置的旧版本保持原摘要。配置差异隐藏群列表和任务选项，草稿与版本文件包含正文，勿填写密钥。
 
-后续由插件配置模型生成表单，接入凭据引用校验和管理台故障提示。更换插件代码或依赖需要重启宿主，不热重载 Python 模块。
+更换插件代码或依赖需要重启宿主，不热重载 Python 模块。
+
+### A9–A14 插件管理界面与执行计划
+
+目标是让插件独立交付配置、诊断和统计。新增一种业务插件时，安装包提供字段和显示说明，管理台用统一组件渲染。宿主维护身份、调度、目标群、投递模式、预算、授权与回执。插件不提供可执行前端脚本、任意 HTML、数据库路径或查询语句。
+
+| 阶段 | 实现 | 验收 |
+|---|---|---|
+| A9 声明式表单 | 受信插件随清单提供有版本的 JSON Schema 字段子集与显示说明。任务字段和分群字段分开。新建和编辑共用表单。 | 至少两种结构的插件共用渲染器。保存、发布均校验，旧插件仍可编辑 JSON。停机查看不启动插件、不取凭据。 |
+| A10 分群授权 | 插件声明所需简介、模型角色。管理员明确确认，宿主按账号、插件、任务和群复核。凭据、模型绑定和预算上限由本机管理员维护。 | 勾选目标群、保存表单都不能自动授权外发。缺项能定位到群。撤权阻止继续使用旧授权。 |
+| A11 健康状态 | 分开显示配置、权限、简介可用性和实际运行结果。 | 在群缺简介、未授权、模型不可用和没有命中之间给出可操作的区别。 |
+| A12 业务统计 | 声明指标、表头与字段，由已加载的插件返回当前任务和群的聚合值及有限条目，宿主负责渲染。 | 仅查看已授权范围，区分插件入选、提交和网关确认，查询不触发模型或发送。 |
+| A13 迁移 | 先迁移外置插件的分群开关和阈值，删除管理台按字段猜测业务类型的逻辑。 | 原有配置与未知字段不丢失，既有任务不用重建，旧版有回退路径。 |
+| A14 开发与回归 | 补齐清单示例、迁移说明、模拟实例与浏览器回归。 | 合成测试覆盖新建、编辑、权限隔离、异常清单、回滚及移动端。真实数据只留本机。 |
+
+先打通声明、读取、渲染、保存与校验，再接授权和可观测性。各阶段均用临时实例验证。插件可用 Pydantic 生成字段描述，在发布包时导出静态声明。复杂跨字段规则仍由插件业务模型校验。后续按实际插件需求扩展条件显示、表格和预览控件。
+
+### 如何声明插件界面
+
+将下面一段追加到上方 `example_feed` 的 `plugin.toml`，角色沿用清单中的 `judge`。发布时同时更新清单、Python 运行清单和本机受信版本。管理台读取 [静态声明](../src/group_agent/automation/forms.py) 时只校验身份、版本、SDK 与能力，既不导入插件，也不解析凭据值。
+
+```toml
+[ui]
+version = 1
+title = "更新通知"
+default_interval_seconds = 60
+summary_only = true
+model_role = "judge"
+enabled_field = "enabled"
+
+[ui.task.style]
+type = "string"
+title = "显示格式"
+enum = ["简短", "详细"]
+default = "简短"
+
+[ui.group.enabled]
+type = "boolean"
+title = "启用本群通知"
+default = false
+
+[ui.group.weight]
+type = "number"
+title = "选择门槛"
+description = "数值越大，筛选越严格。"
+exclusiveMinimum = 0.0
+maximum = 1.0
+default = 0.7
+required = true
+summary = true
+
+[ui.group.excluded]
+type = "array"
+title = "排除词"
+widget = "tags"
+
+[ui.metrics]
+reviewed = "今日检查"
+selected = "符合条件"
+
+[ui.columns]
+title = "标题"
+result = "筛选结果"
+```
+
+- 任务字段保存到 `options.<key>`，分群字段保存到 `options.groups.<目标群>.<key>`。表单默认值用于填充控件。`default_interval_seconds` 指定新建任务时的建议间隔，已有任务保留自己的触发设置。插件为缺少可选字段的历史配置自行提供默认值。宿主保留未展示的参数，移除目标时一并清除表单管理的该群参数。
+- 支持布尔、整数、数值、字符串、字符串列表，分别使用 `boolean`、`integer`、`number`、`string`、`array`。字符串可以用 `enum` 生成下拉框，或用 `widget = "textarea"` 生成多行输入。列表每行一项。数值可设 `minimum`、`exclusiveMinimum`、`maximum`。分群字段标记 `summary = true` 后会在任务卡片上显示。
+- 无需模型或简介的插件可省略对应声明。模型角色必须已在清单声明并由本机绑定。启用字段必须是分群布尔值。启用且需要简介或模型的群要加入 `context_groups`。
+- 有多套历史配置时可在 `[ui]` 指定 `discriminator = "weight"`，指向新版必填分群字段。所有目标均缺少这个字段时沿用 JSON 编辑。任一群已有该字段时，统一按新版表单检查所有目标。迁移前核对旧参数的含义，不自动改写旧规则，也不复制其他群的授权。
+- `GET /api/config` 的 `automation_forms` 只提供表单。旧清单无 `[ui]` 时已有任务可编辑 JSON，安装信息不匹配时显示清单异常。保存草稿和应用配置都会重新校验已识别的表单。模拟实例可检查静态表单，禁止载入外置代码和修改运行授权。
+
+### 分群授权与运行面板
+
+1. 在管理台设置目标、运行模式和背景范围，保存并应用，停启 Agent 载入任务。运行中的任务可从“权限与运行”选择一个群，核对简介范围、模型别名和共享预算，单独确认或撤回。操作立即作用于当前运行任务。模型许可与网关发送开关彼此独立。
+2. [授权记录](../src/group_agent/automation/access.py) 位于宿主自动化库的 `task_access` 表，按账号、插件、任务、群区分。首次使用沿用本机 `summary_only` 与 `model_groups`。有明确记录后按该记录执行，包括撤权。更换已确认的角色或别名须重新确认。管理员仍在本机配置安装、角色绑定、模型凭据、自动化与插件预算。
+3. `GET /api/automation/tasks/{task_id}/panel?group=...` 读取运行授权、缺项、可用简介状态及当天统计。检查不调用模型。群简介遵守当前共享开关。健康检查通过表示本机前置条件满足，模型服务是否可用还需查看最近的实际处理结果。
+4. `POST /api/automation/tasks/{task_id}/access` 需要管理台登录及请求头，正文含 `plugin`、`group`、`alias`、`revision`、`summary` 和 `model`。旧版本号会被拒绝。缺授权目标不进入本轮 `ctx.targets`，其他目标照常执行。撤权会使旧执行和排队项的授权版本失效，重新勾选也不会复活旧项。已经外发的请求无法撤回。
+5. 即时通知应按 `ctx.target_since[group]` 过滤发布时间和首次接收时间。该值取启动、恢复与该群最近一次权限变更中最晚的时间。按群处理权限异常，避免单群失败阻断后续目标。
+
+插件可实现同步只读方法 `dashboard(self, task, target, since, limit)`。参数依次为任务 ID、目标群、北京时间当日零点的 Unix 秒和最大记录数 20。插件按安装账号、任务、目标和时间过滤自身数据库，使用索引限制查询开销。返回结构示例为
+
+```json
+{
+  "metrics": {"reviewed": 8, "selected": 2},
+  "rows": [{"title": "示例更新", "result": "已提交"}]
+}
+```
+
+[运行面板](../src/group_agent/admin/automation_panels.py)只展示清单声明的指标和列，最多各 10 个，单元格允许数字或至多 256 字符的纯文本。插件统计异常时仍可查看权限。业务入选和提交由插件记录，宿主按网关成功回执时间另计“已送达”。逐条结果以“推送记录”为准。
+
+升级前备份本机受信文件、自动化库、插件包及业务库。回退旧版宿主前先暂停发送，在本机受信文件中同步新授权记录里的撤权，旧版宿主无法识别 `task_access`。核对版本配对和目标后再恢复运行。
 
 ### 最小 SDK
 
@@ -123,7 +213,7 @@ options = { text = "晚间活动即将开始。" }
 |---|---|
 | create(installation) | 仅外置包使用，提供 directory、bot_id、secrets 和 roles |
 | start(ctx) / stop() | 获取时钟并管理插件生命周期。由插件停止接收和释放业务库 |
-| execute(ctx) | 使用 ctx.task、ctx.execution、ctx.options、ctx.targets 和 ctx.available_since |
+| execute(ctx) | 使用 ctx.task、ctx.execution、ctx.options、ctx.targets、ctx.available_since 和 ctx.target_since |
 | await ctx.delivery.submit(target=..., content=..., dedup_key=..., expires_at=...) | 到期时间为 Unix 秒。重复提交返回 None，排队成功不代表已送达 |
 | await ctx.groups.get_context(group_id) | 按群读取已授权快照 |
 | await ctx.models.generate(group, role, prompt, content) | 限本地授权角色。structured 另接收 JSON Schema，返回 JSON 字符串，插件负责业务校验 |
@@ -140,7 +230,7 @@ options = { text = "晚间活动即将开始。" }
 ## 3. 发送边界与可靠性
 
 1. **共享写入端。** [LiveSender](../src/group_agent/live_send.py) 持有唯一写入通道，主动消息由独立入口发送。OneBot 与 Milky 均接受无引用文字和 PNG。普通问答的原提问与撤回检查保持不变。
-2. **排队。** 有问答运行时暂缓自动化。复用账号及群的发送限速，只申请当前可用时隙。队列最多保留 64 条，默认有效期 120 秒，自定义期限最长为入队后 300 秒。插件可把静默起点作为到期时间。
+2. **排队。** 有问答运行时暂缓自动化。问答、主人命令和主动投递共享账号及群的发送限速，统一使用事件循环的单调时钟。自动化只申请当前可用时隙。入库时间与过期时间使用 Unix 时间戳。队列最多保留 64 条，默认有效期 120 秒，自定义期限最长为入队后 300 秒。插件可把静默起点作为到期时间。
 
 3. **两次校验。** 入队与等待结束、写帧前均核对当前账号、群成员状态、访问策略、显式授权、任务版本、暂停、发送开关、过期时间和内容。当前身份或目标不确定时拒发。发送端只接受约定的纯文本或受管图片，不接收原始协议段、任意路径、提及或外部图片地址。
 4. **两个协议分别验收。** 先验证无引用文本，再验证图片和回执 ID。某协议尚未支持的类型显示不可用，不能静默改用另一个网关。只在发送前明确失败时按策略降级为文字，结果不确定时不再发第二条。
@@ -165,6 +255,20 @@ options = { text = "晚间活动即将开始。" }
 ## 4. 复用模型、上下文与渲染
 
 [模型服务](../src/group_agent/automation/inference.py) 复用 LiveModel、协议适配器、凭据和单价。后台并发为 1，每次调用结束关闭客户端。DeepSeek 的 OpenAI 兼容通道关闭思考。角色不自动降级到回答模型。按北京时间自然日预留自动化总额与插件额度，已知用量按实际结算，未知用量和重启遗留预留保守占位。启用账号账本时另写一条 serve 用量，任务标记含插件、角色和执行 ID。自动化不占用普通回答的日额度。
+
+### 概率判断与动态简介
+
+开发版提供 `await ctx.models.decide(target, role, prompt, content)`。返回 [Vertex Decisions API](https://docs.cloud.google.com/gemini/platform/models/capabilities/decisions/developer-guide) 的肯定概率 `noul`。仅支持全球端点的 `gemini-decision-2`。使用独立模型别名，协议为 `google-genai`、`vertex=true`、`api_version="v1beta1"`，按输入计价。角色授权、单并发、预算和账本沿用生成模型的机制。失败不重试，发送后用量不明时保留预算预留。
+
+本机在 `trusted.toml` 顶层按需配置下列两项，默认均为空。示例中的名称和路径均为占位符。
+
+```toml
+decision_adc = { decision_alias = "/private/path/application_default_credentials.json" }
+summary_only = [{ bot = "BOT", group = "G1", purpose = "example:task_id" }]
+```
+
+- `decision_adc` 指向 Google Cloud CLI 生成的用户 ADC 文件。先用 `gcloud auth application-default login` 和 `gcloud auth application-default set-quota-project PROJECT_ID` 授权。项目须与模型引用的项目一致。模型配置沿用 Vertex 连接字段，调用只用 OAuth。凭据文件与访问令牌仅由宿主处理。
+- 本机 `summary_only` 为列出的账号、群与 `插件ID:任务ID` 提供初始许可。分群授权面板可单独覆盖。需要现有群上下文授权。选择这个模式将允许读取旧群画像的简介和后续编辑，最多 300 字，话题为空。存在任一新版审核记录后只允许当前有效且已共享的简介。缺失、撤销共享或失效时返回空，不回退。宿主在外发模型调用、提交和实际投递前复查快照。未声明简介专用模式的插件沿用默认 A7 规则。
 
 ### A7 群上下文
 

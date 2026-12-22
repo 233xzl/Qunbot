@@ -12,7 +12,9 @@ from uuid import uuid4
 from ..config import ENV_NAME, _read_env
 from ..provider_adapters import protocol_adapter
 from .inference import Pool, Roles
-from .models import PluginManifest, _validate_identifier
+from .models import _validate_identifier
+from .access import Access
+from .forms import form_for, manifest as read_manifest
 from .render import Renderer
 
 
@@ -37,6 +39,8 @@ class Extensions:
         self.models_allowed = models_allowed
         self.root = host.store.path.parent
         self.bindings = {}
+        self.forms = {}
+        self.access = None
         self.modules = []
         self.renderer = Renderer()
         self.pool = None
@@ -48,7 +52,11 @@ class Extensions:
             return errors
         local = tomllib.loads(path.read_text(encoding="utf8"))
         self.pool = Pool(
-            self.host.store, self.settings, amount(local.get("daily_cny", 0)), self.account
+            self.host.store,
+            self.settings,
+            amount(local.get("daily_cny", 0)),
+            self.account,
+            decision_adc=local.get("decision_adc", {}),
         )
         for name, grant in local.get("plugins", {}).items():
             if not (
@@ -61,6 +69,14 @@ class Extensions:
                 self.install(name, grant)
             except Exception as exc:
                 errors[name] = type(exc).__name__
+        try:
+            self.access = Access(self, local, config)
+        except Exception:
+            self.host.access_stamp = lambda task, target: (
+                None if task.plugin_id in self.bindings else (0, 0)
+            )
+            raise
+        self.host.access_stamp = self.access.stamp
         return errors
 
     def install(self, name, grant):
@@ -69,26 +85,14 @@ class Extensions:
             raise ValueError("duplicate plugin")
         root = self.root.resolve() / "extensions" / name
         package = root / "src" / name
-        manifest_path = root / "plugin.toml"
+        manifest, info = read_manifest(self.root, name, grant)
+        capabilities = manifest.capabilities
+        form = form_for(manifest, info)
         entry = package / "__init__.py"
-        if (
-            manifest_path.resolve() != manifest_path
-            or entry.resolve() != entry
-            or any(p.is_symlink() or p.is_junction() for p in package.rglob("*"))
+        if entry.resolve() != entry or any(
+            p.is_symlink() or p.is_junction() for p in package.rglob("*")
         ):
             raise ValueError("untrusted path")
-        info = tomllib.loads(manifest_path.read_text(encoding="utf8"))
-        capabilities = tuple(info.get("capabilities", []))
-        manifest = PluginManifest(info["id"], info["version"], info["sdk_major"], capabilities)
-        if (
-            name != manifest.plugin_id
-            or info["version"] != grant["version"]
-            or info["entrypoint"] != "create"
-            or info["config_version"] != 1
-            or set(capabilities) - {"groups.read", "models", "render"}
-            or set(capabilities) != set(grant.get("capabilities", []))
-        ):
-            raise PermissionError("plugin manifest mismatch")
         roles = grant.get("roles", {})
         if set(roles) - set(info.get("roles", [])) or (roles and "models" not in capabilities):
             raise PermissionError("role not declared")
@@ -117,6 +121,8 @@ class Extensions:
         if plugin.manifest != manifest:
             raise ValueError("runtime manifest mismatch")
         self.host.register_plugin(plugin)
+        if form:
+            self.forms[name] = form
         self.bindings[name] = (
             roles,
             budget,
@@ -127,10 +133,9 @@ class Extensions:
     def resources(self, task, execution, check):
         roles, limit, render, groups = self.bindings.get(task.plugin_id, ({}, 0, False, ()))
 
-        async def authorized(target):
-            await check(target)
+        async def authorized(target, role):
             if (
-                target not in groups
+                not self.access.model_allowed(task, target, role, groups)
                 or target not in self.host.context_groups(task.task_id)
                 or task.task_id in self.host.restricted
             ):
@@ -138,8 +143,10 @@ class Extensions:
 
         models = None
         if self.models_allowed and roles and limit and self.pool.total:
-            client = Roles(self.pool, task, execution, authorized, roles, limit)
-            models = SimpleNamespace(generate=client.generate, structured=client.structured)
+            client = Roles(self.pool, task, execution, check, roles, limit, authorize=authorized)
+            models = SimpleNamespace(
+                generate=client.generate, structured=client.structured, decide=client.decide
+            )
         return models, self.renderer if render else None
 
     def close(self):

@@ -858,6 +858,103 @@ pre {
   gap: 12px 22px;
   margin-bottom: 16px;
 }
+.auto-settings small {
+  flex-basis: 100%;
+}
+.auto-mode, .auto-target-options, .auto-target-options label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+#auto-type {
+  width: auto;
+  max-width: 100%;
+}
+.auto-permissions, .auto-metrics {
+  display: flex;
+  align-items: center;
+  gap: 12px 20px;
+  flex-wrap: wrap;
+  padding: 16px;
+  margin: 16px 0;
+  border-radius: 12px;
+  background: #f5f7fb;
+}
+.auto-permissions strong, .auto-permissions small {
+  flex-basis: 100%;
+}
+.auto-permissions small, .auto-metrics small, .auto-target-options small {
+  color: #627089;
+}
+.auto-metrics div {
+  flex: 1 0 80px;
+}
+.auto-metrics b {
+  display: block;
+  font-size: 20px;
+}
+.auto-results {
+  max-height: 325px;
+  overflow: auto;
+  margin-top: 12px;
+}
+.auto-results td {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 72px;
+}
+.auto-results td:nth-child(2) {
+  min-width: 190px;
+}
+.auto-target-options .field {
+  align-items: flex-start;
+  flex: 1 1 225px;
+  min-width: 0;
+}
+.auto-target-options .field small {
+  flex-basis: 100%;
+}
+.auto-target-options > .auto-toggle {
+  flex: 0 0 100%;
+}
+.auto-target-options > div:has(.auto-toggle) {
+  flex: 1 0 100%;
+}
+#auto-form > small {
+  display: block;
+  color: #627089;
+  line-height: 1.55;
+}
+.auto-target-options textarea {
+  min-height: 66px;
+}
+.auto-mode select {
+  width: auto;
+  padding: 6px 10px;
+}
+.auto-target-options {
+  margin: 4px 0 8px 24px;
+  align-items: flex-start;
+  gap: 0 16px;
+}
+.auto-target-options input[type="number"] {
+  width: 100px;
+  padding: 6px;
+}
+.auto-target-options:empty {
+  display: none;
+}
+.auto-task small.auto-warning {
+  color: #9c5300;
+}
+#auto-form > .auto-toggle {
+  margin: 14px 0 6px;
+}
+#auto-form > .muted {
+  font-size: 13px;
+  margin-top: 10px;
+}
 .auto-toggle {
   cursor: pointer;
   gap: 7px;
@@ -872,7 +969,7 @@ pre {
   border: 1px solid #e1e4e9;
   border-radius: 12px;
   padding: 12px;
-  max-height: 175px;
+  max-height: min(365px, 42vh);
   overflow-y: auto;
   min-width: 0;
 }

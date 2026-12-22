@@ -1,5 +1,6 @@
 """Single low-priority writer. Authorizations and PNG buffers never survive a restart."""
 
+import asyncio
 import math
 
 from .models import AutomationConfigError
@@ -49,7 +50,10 @@ class Dispatch:
                 self.store.finish_delivery(key, "cancelled", "Expired")
                 del self.pending[key]
                 continue
-            if self.busy() or self.rate.reserve(group, now, immediate_only=True) > now:
+            # Replies and owner commands share this limiter on the event-loop clock.
+            # Only persisted deadlines and claims use wall time.
+            tick = asyncio.get_running_loop().time()
+            if self.busy() or self.rate.reserve(group, tick, immediate_only=True) > tick:
                 continue
             claimed = self.store.con.execute(
                 "UPDATE dispatch SET claimed_at=? WHERE delivery_id=? AND claimed_at IS NULL "

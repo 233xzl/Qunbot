@@ -9,6 +9,7 @@ from uuid import uuid4
 from ..config import load_model_credentials
 from ..models import BudgetExceeded, LiveModel, ModelCallError
 from ..provider_adapters import build_pai_model
+from .decisions import MODEL, VertexDecisions
 from .models import task_timezone
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS model_usage (
@@ -93,7 +94,8 @@ class BackgroundModel(LiveModel):
 
 
 class Roles:
-    def __init__(self, pool, task, execution, check, bindings, limit):
+    def __init__(self, pool, task, execution, check, bindings, limit, *, authorize=None):
+        self.authorize = authorize
         self.pool, self.task, self.execution, self.check = pool, task, execution, check
         self.bindings, self.limit = bindings, limit
 
@@ -107,11 +109,23 @@ class Roles:
         json.loads(raw)
         return raw
 
+    async def decide(self, target, role, prompt, content):
+        return await self._invoke(target, role, prompt, content, decision=True)
+
     async def generate(self, target, role, prompt, content):
+        return await self._invoke(target, role, prompt, content, decision=False)
+
+    async def _invoke(self, target, role, prompt, content, *, decision):
         if role not in self.bindings:
             raise PermissionError("unbound role")
-        async with self.pool.slot:
+
+        async def authorize():
             await self.check(target)
+            if self.authorize:
+                await self.authorize(target, role)
+
+        async with self.pool.slot:
+            await authorize()
             cfg = self.pool.settings()
             alias = self.bindings[role]
             spec = cfg.models[alias]
@@ -126,6 +140,12 @@ class Roles:
                 self.pool.account,
             )
             try:
+                if decision:
+                    return await self.pool.decisions.decide(
+                        cfg, spec, prompt, content, budget, authorize
+                    )
+                if spec.model == MODEL:
+                    raise ValueError("decision-only alias")
                 credentials = load_model_credentials(cfg.credentials, spec)
                 model = BackgroundModel(
                     spec,
@@ -138,12 +158,15 @@ class Roles:
                     return result
                 finally:
                     await model.aclose()
+            except PermissionError:
+                raise
             except (ModelCallError, BudgetExceeded, ValueError, OSError):
                 raise ConnectionError("automation model unavailable") from None
 
 
 class Pool:
-    def __init__(self, store, settings, total, account=None):
+    def __init__(self, store, settings, total, account=None, *, decision_adc=None):
+        self.decisions = VertexDecisions(decision_adc or {})
         self.account = account
         self.store, self.settings, self.total = store, settings, total
         store.con.executescript(SCHEMA)
