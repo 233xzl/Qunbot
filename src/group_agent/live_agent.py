@@ -767,7 +767,7 @@ def render_material(
             elif kind == "face":
                 out.append("[表情]")
             elif kind in ("video", "record", "file"):
-                out.append("[视频/语音/文件，无法读取]")
+                out.append("[视频/语音/文件，可用附件见本题编号]")
             elif kind == "redacted":
                 out.append("[转发或卡片，内容不可用]")
             elif kind in ("json", "xml"):
@@ -1304,6 +1304,13 @@ class LiveAgent:
         # content is unavailable gives no object (batch-02 expects clarify there).
         quoted_ev = next((e for e in prior if quoted and str(e.get("message_id")) == quoted), None)
         state.quoted_present = quoted_ev is not None and _readable(quoted_ev)
+        if quoted_ev and self.config.answer_tools and trace.cost_mode == "normal":
+            from .attachments import attachment_flag
+
+            state.quoted_present |= any(
+                getattr(self.replay.limits, attachment_flag(seg) or "", False)
+                for seg in _segments(quoted_ev)
+            )
         state.request_images = any(
             _available_image(s)
             for ev in (anchor, quoted_ev)
@@ -2313,6 +2320,7 @@ class LiveAgent:
                     return current.blocked_users
 
                 check_update = getattr(self.replay, "can_update_member", None)
+                prior_question = getattr(self.replay, "prior_question", None)
                 allow_update = (
                     check_update is not None and not state.member_updated
                     and message.text.strip() and check_update(trace, message, seq)
@@ -2326,6 +2334,10 @@ class LiveAgent:
                     policy=memory_policy,
                     request=message if allow_update else None,
                     can_update=(lambda: check_update(trace, message, seq)) if allow_update else None,
+                    prior_question=(
+                        (lambda uid, mid: prior_question(trace, uid, mid))
+                        if allow_update and prior_question else None
+                    ),
                 )
 
         def _build_extra(mem_sec: str) -> str:
@@ -2362,6 +2374,21 @@ class LiveAgent:
         }
         view_holder: list[Any] = [None]
         tool_lock = asyncio.Lock()
+        media_tools = None
+        limits = self.replay.limits
+        if (
+            cfg.answer_tools
+            and trace.cost_mode == "normal"
+            and collecting
+            and getattr(self.replay, "forward_visible", None)
+            and settings_obj is not None
+        ):
+            from .media_tools import MediaTools
+
+            media_tools = MediaTools(
+                self.replay, trace, message, state, active_catalog, loaded_detail, limits
+            )
+        reader = None
 
         def register_cover_image(url: str, role: str) -> str | None:
             if not url or not isinstance(url, str):
@@ -2384,10 +2411,7 @@ class LiveAgent:
 
             async def web_search(query: str) -> str:
                 """检索必要的外部事实，返回本次来源与摘要；综合摘要未逐句核实。"""
-                async with tool_lock:
-                    start = len(state.web.calls)
-                    await state.web.search(query)
-                    return state.web.tool_result(start)
+                return await state.web.invoke(state.web.search, query)
 
             async def read_url(url: str) -> str:
                 """读取 URL 指向的内容，返回取得的材料、来源及获取状态。
@@ -2397,14 +2421,19 @@ class LiveAgent:
                 Args:
                     url: 要读取的完整 HTTP 或 HTTPS 链接，可来自用户材料或搜索结果。
                 """
-                async with tool_lock:
-                    start = len(state.web.calls)
-                    await state.web.read_link(url)
-                    return state.web.tool_result(start)
+                return await state.web.invoke(state.web.read_link, url)
+
+            if media_tools and limits.visual_search and media_tools.search_intent:
+
+                async def web_search(query: str, image_id: str = "") -> str:
+                    """查网页资料。用户要求查证指定图片且文字不足时可附本题图片编号。"""
+                    return await media_tools.visual_web_search(query, image_id)
 
             if state.web.budget.left["search"]:
+                web_search.available = lambda: state.web.budget.left["search"] > 0
                 tools.append(web_search)
             if state.web.budget.left["read"]:
+                read_url.available = lambda: state.web.budget.left["read"] > 0
                 tools.append(read_url)
         session_spec_fn = getattr(self.replay, "session_spec", None)
         session_on = bool(
@@ -2416,7 +2445,19 @@ class LiveAgent:
             cfg.answer_tools
             and trace.cost_mode == "normal"
             and image_reads_limit > 0
-            and (active_catalog or state.links or trace.cards or session_on)
+            and (
+                active_catalog
+                or state.links
+                or trace.cards
+                or session_on
+                or (
+                    media_tools
+                    and (
+                        media_tools.avatar_intent
+                        or (limits.image_searches and media_tools.search_intent)
+                    )
+                )
+            )
         ):
 
             def _norm_img_tag(raw: Any) -> str:
@@ -2462,6 +2503,10 @@ class LiveAgent:
                         if state.web is not None
                         else (self.config.web_http or SafeHttp(max_bytes=MAX_IMAGE_BYTES))
                     )
+                    if media_tools:
+                        await media_tools.prefetch(
+                            requested[: image_reads_limit - image_reads_used], high_detail
+                        )
                     for tag in requested:
                         if image_reads_used >= image_reads_limit:
                             notes.append(f"{tag}：超出本次读图上限，未读取")
@@ -2470,6 +2515,10 @@ class LiveAgent:
                         if entry is None:
                             notes.append(f"{tag}：编号不存在")
                             continue
+                        if media_tools and (entry.get("candidate") or entry.get("avatar")):
+                            if not media_tools.entry_allowed(entry) or not entry.get("raw_bytes"):
+                                notes.append(f"{tag}：预览不可用，请查看来源页")
+                                continue
                         prev = loaded_detail.get(tag)
                         if prev == "high" or (prev == "normal" and not high_detail):
                             notes.append(f"{tag}：本次对话中已经提供过")
@@ -2514,6 +2563,8 @@ class LiveAgent:
                         except Exception as exc:  # noqa: BLE001
                             notes.append(f"{tag}：解码失败（{type(exc).__name__}）")
                             continue
+                        if entry.get("candidate"):
+                            entry["viewed"] = raw
                         image_reads_used += 1
                         loaded_detail[tag] = "high" if high_detail else "normal"
                         loaded_tags.append(tag)
@@ -2522,6 +2573,8 @@ class LiveAgent:
                         base_label = f"{tag}（{entry.get('role') or '图片'}）" + (
                             "（动画首帧）" if animated else ""
                         )
+                        if media_tools and (entry.get("candidate") or entry.get("avatar")):
+                            media_tools.cached_parts[tag] = [base_label, *img_parts]
                         for idx, part in enumerate(img_parts, 1):
                             lbl = (
                                 base_label
@@ -2549,7 +2602,21 @@ class LiveAgent:
 
             if state.web is not None:
                 state.web.on_cover_image = register_cover_image
+            read_images.available = lambda: image_reads_used < image_reads_limit
+            reader = read_images
             tools.append(read_images)
+        if media_tools:
+
+            async def consume_gif():
+                nonlocal image_reads_used
+                async with tool_lock:
+                    if image_reads_used >= image_reads_limit:
+                        return False
+                    image_reads_used += 1
+                    return True
+
+            media_tools.consume_gif = consume_gif
+            tools.extend(media_tools.tools(reader))
         forward = getattr(trace, "_forward_pages", None)
         if forward is not None and cfg.answer_tools and trace.cost_mode == "normal":
 
@@ -2575,6 +2642,17 @@ class LiveAgent:
             from .memory import memory_tool_functions
 
             tools += memory_tool_functions(memory_tools)
+        for tool in tools:
+            if tool.__name__ in ("get_member_profile", "search_group_memory"):
+                tool.available = lambda: memory_tools.left > 0
+            elif tool.__name__ == "grep_group_history":
+                tool.available = lambda: history.left["search"] > 0
+            elif tool.__name__ == "read_group_history":
+                tool.available = lambda: history.left["read"] > 0
+            elif tool.__name__ == "read_forward":
+                tool.available = lambda: forward.reads_left > 0
+            elif tool.__name__ == "update_member_profile":
+                tool.available = lambda: not memory_tools.updated
         tool_names = [t.__name__ for t in tools]
         instructions = for_tools(
             cfg.prompt_text.get("answer", ANSWER_INSTRUCTIONS), set(tool_names)
@@ -2741,19 +2819,40 @@ class LiveAgent:
                     turn.labels if in_session else material.labels, str(trace.user_id),
                     previous=view.member_refs if in_session else None,
                     reads=view.memory_reads if in_session else None,
+                    prior_questions=view.prior_questions if in_session else (),
                 )
                 if refs:
                     parts.append(section("notes", refs))
             if state.web is not None and cfg.answer_tools:
                 parts.append(state.web.material())
+            if media_tools:
+                media_tools.native = runner.model.google
+                media_tools.outgoing = None
+                if media_tools.candidate_notes:
+                    parts.append(section("web", "\n".join(media_tools.candidate_notes.values())[:6000]))
+                if runner.parts is not text_parts:
+                    for tag, cached in media_tools.cached_parts.items():
+                        if tag not in media_tools.done or runner.model.google:
+                            parts.extend(cached)
+                if media_tools.notes:
+                    parts.append(
+                        section(
+                            "notes",
+                            "\n".join(media_tools.notes)
+                            if runner.model.google
+                            else "当前模型不能读取音视频或文档，请说明缺口。",
+                        )
+                    )
             parts.append(cfg.prompt_text.get("reply_contract", REPLY_CONTRACT))
             return parts
 
         for runner in runners:
+            if media_tools:
+                runner.request_check = media_tools.still_allowed
             if tools:
-                runner.tools = tools
-                runner.max_requests = 6
-                runner.max_tool_calls = 8
+                runner.tools = [
+                    t for t in tools if t.__name__ != "read_attachment" or runner.model.google
+                ]
             runner.parts_factory = lambda runner=runner: attempt_parts(runner)
         chain = FallbackModel(*runners)
         try:
@@ -2763,6 +2862,8 @@ class LiveAgent:
         except Exception as exc:  # noqa: BLE001 - every answer attempt failed
             kind = getattr(exc, "kind", type(exc).__name__)
             failure = f"answer_failed:{kind}"
+            if kind == "media_revoked":
+                raise LiveFailure(failure) from None
             if gemini_skipped:
                 trace.degraded.append("answer_gemini_skipped")
             if not cfg.fallback_reply_text:
@@ -2770,7 +2871,7 @@ class LiveAgent:
             # Fallback reply: published like an answer (record-only online), marked so it is
             # never mistaken for a model answer.
             state.record["answer_failed"] = failure
-            state.record["answer_fallback_used"] = True
+            state.record["answer_fallback_used"] = gemini_skipped or len(chain.attempts) > 1
             trace.degraded.append("fallback_reply")
             trace.mark(self.replay.now(), "fallback_reply", "fallback_reply")
             return cfg.fallback_reply_text, "fallback_reply"
@@ -2779,14 +2880,24 @@ class LiveAgent:
                 self._log_call(trace, state, "answer", record)
             self._stage(state, "answer", started)
             state.record["answer_attempts"] = [[i, err] for i, err in chain.attempts]
+            state.record["remaining_tools"] = {
+                **(state.web.budget.left if state.web else {}),
+                "image_reads": image_reads_limit - image_reads_used,
+                **(
+                    {"history_search": history.left["search"], "history_read": history.left["read"]}
+                    if history
+                    else {}
+                ),
+                **({"memory": memory_tools.left} if memory_tools else {}),
+            }
             extra_tool_calls = []
             if history is not None and history.calls:
                 extra_tool_calls.extend(history.calls)
             if memory_tools is not None and memory_tools.calls:
                 state.member_updated |= memory_tools.updated
                 extra_tool_calls.extend(memory_tools.calls)
-            if extra_tool_calls:
-                trace.tool_calls += extra_tool_calls
+            trace.tool_calls += extra_tool_calls
+            if trace.tool_calls:
                 state.record["tools"] = [
                     c.get("name") + ":" + c.get("status", "") for c in trace.tool_calls
                 ]
@@ -2798,7 +2909,11 @@ class LiveAgent:
             source += ":no_images"
         fallback_used = gemini_skipped or chain.attempts[-1][0] > 0
         state.record["answer_fallback_used"] = fallback_used
-        out = winner.session_out
+        if media_tools and media_tools.used:
+            trace._selected_image = media_tools.outgoing
+            trace._media_checks = tuple(media_tools.checks)
+        # Session histories may not retain temporary signed links or attachment bytes.
+        out = None if media_tools and media_tools.used else winner.session_out
         if out is not None and out.get("messages") is not None and view is not None:
             view.messages, view.tokens = out["messages"], int(out.get("tokens") or 0)
             if history is not None:

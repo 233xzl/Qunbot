@@ -13,6 +13,10 @@ Provider error text is never stored, only safe class names and status codes.
 from __future__ import annotations
 
 import asyncio
+import base64
+from contextvars import ContextVar
+import hashlib
+from itertools import count as counter
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -194,6 +198,11 @@ class WebCredentials:
     base_url: str = DEEPSEEK_WEB_BASE
 
 
+class ImageResults(list):
+    """A confirmed empty response is free, unlike an unknown transport outcome."""
+    cost_cny = None
+
+
 class DeepSeekWebClient:
     """Official DeepSeek search/fetch endpoints (legacy AstrBot request/response shape)."""
 
@@ -251,6 +260,51 @@ class DeepSeekWebClient:
             )
         return out
 
+    async def image_search(self, query, image, region, count, timeout):
+        body = {
+            "type": "image_to_image" if image else "text_to_image",
+            "count": count,
+            "need_content": False,
+        }
+        if query:
+            body["query"] = query[:300]
+        if image:
+            body["image"] = {"base64": base64.b64encode(image).decode("ascii")}
+            if region:
+                body["image"]["region"] = dict(zip(("x_min", "y_min", "x_max", "y_max"), region))
+        try:
+            data = await self._post("/v1/tools/search", body, timeout)
+        except WebError as exc:
+            if exc.kind.startswith("http_"):
+                exc.cost_cny = 0.0
+            raise
+        hits = ImageResults()
+        raw = data.get("results")
+        if not isinstance(raw, list):
+            raise WebError("invalid_json")
+        if not raw:
+            hits.cost_cny = 0.0
+        for item in raw[:count]:
+            if not isinstance(item, dict):
+                continue
+            page = item.get("url")
+            try:
+                check_url(page)
+            except UnsafeUrl:
+                continue
+            info = item.get("image")
+            info = info if isinstance(info, dict) else {}
+            hits.append(
+                {
+                    "url": page,
+                    "title": str(item.get("title") or "")[:160],
+                    "summary": str(item.get("snippet") or item.get("summary") or "")[:300],
+                    "thumbnail": info.get("thumbnail_url"),
+                    "full": info.get("url"),
+                }
+            )
+        return hits
+
     async def fetch(self, url: str, timeout: float) -> dict:
         data = await self._post("/v1/tools/fetch", {"url": url}, timeout)
         content = str(data.get("content") or "")
@@ -292,6 +346,7 @@ class WebBackends:
     fetch: Any
     search_fallback: Any = None
     fetch_fallback: Any = None
+    images: Any = None
 
     @property
     def provider_name(self) -> str:
@@ -300,6 +355,10 @@ class WebBackends:
     def route(self, op: str) -> tuple[Any, Any]:
         if op == "search":
             return self.search, self.search_fallback
+        if op == "image":
+            return self.images, None
+        if op != "fetch":
+            raise ValueError("unknown web operation")
         return self.fetch, self.fetch_fallback
 
 
@@ -338,6 +397,16 @@ def _google_web_client(settings, alias: str, key: str, *, url_context: bool):
     )
 
 
+def needs_image_client(settings):
+    return bool(settings.web.image_search) and bool(
+        settings.runtime.image_searches
+        or any(
+            p.get("enabled") and p.get("runtime", {}).get("image_searches")
+            for p in settings.group_profiles.values()
+        )
+    )
+
+
 def build_web_backends(settings) -> WebBackends:
     from .config import load_web_api_key
 
@@ -346,7 +415,7 @@ def build_web_backends(settings) -> WebBackends:
         key: getattr(spec, key) for key in ("search", "search_fallback", "fetch", "fetch_fallback")
     }
     deepseek = None
-    if "deepseek" in bindings.values():
+    if "deepseek" in bindings.values() or needs_image_client(settings):
         deepseek = DeepSeekWebClient(
             WebCredentials(load_web_api_key(settings.credentials, spec), spec.base_url)
         )
@@ -360,7 +429,7 @@ def build_web_backends(settings) -> WebBackends:
             clients[key] = _google_web_client(
                 settings, alias, key, url_context=key.startswith("fetch")
             )
-    return WebBackends(**clients)
+    return WebBackends(**clients, images=deepseek if spec.image_search else None)
 
 
 def build_web_client(settings) -> Any:
@@ -443,6 +512,9 @@ def _clock(ts: Any) -> str:
     return ""
 
 
+_invocation = ContextVar("web_invocation", default=None)
+
+
 @dataclass
 class WebTool:
     """Per-run web access with budget, timeouts, dedup and source records."""
@@ -468,8 +540,39 @@ class WebTool:
     _cache: dict = field(default_factory=dict)
     _entries: dict = field(default_factory=dict)
 
+    _locks: dict = field(default_factory=dict)
+    _sequence: Any = field(default_factory=lambda: counter(1))
+
+    def __post_init__(self):
+        self.network = asyncio.Semaphore(self.limits.tool_concurrency)
+
+    def _append(self, entry):
+        scope = _invocation.get()
+        if scope is not None:
+            number, calls = scope
+            entry["invocation"] = number
+            calls.append(entry)
+        self.calls.append(entry)
+
+    async def invoke(self, operation, *args, **kwargs):
+        """Bind evidence to one model call even when downloads finish out of order."""
+        calls = []
+        token = _invocation.set((next(self._sequence), calls))
+        try:
+            async with self.network:
+                await operation(*args, **kwargs)
+            return self.tool_result(0, calls=calls)
+        finally:
+            _invocation.reset(token)
+
+    async def _call(self, tool, key, args, work, **kw):
+        # Only identical operations wait for each other. Results and reservations
+        # are scoped to one question. No worker can outlive a cancelled question.
+        async with self._locks.setdefault((tool, key), asyncio.Lock()):
+            return await self._attempt(tool, key, args, work, **kw)
+
     # -- bookkeeping ----------------------------------------------------------------
-    async def _call(
+    async def _attempt(
         self,
         tool: str,
         key: str,
@@ -482,6 +585,7 @@ class WebTool:
         channel: str | None = None,
         unit: tuple[str, float] = ("CNY", 1.0),
         model_id: str | None = None,
+        reserve_ok: bool = False,
     ):
         """Dedup, budget, timeout and records around one tool call; None on failure.
 
@@ -494,12 +598,12 @@ class WebTool:
         unit): CNY for the per-call DeepSeek tools, the model table's currency for an
         estimate billed after a failed Google request."""
         if self.ledger is not None and not getattr(self.ledger, "web_allowed", lambda: True)():
-            self.calls.append({"name": tool, "status": "disabled"})
+            self._append({"name": tool, "status": "disabled"})
             return None
         cache_key = (tool, key)
         if cache_key in self._cache:
             previous = self._entries.get(cache_key, {})
-            self.calls.append(
+            self._append(
                 {
                     "name": tool,
                     "status": "dedup",
@@ -515,11 +619,15 @@ class WebTool:
             **args,
             "fetched_at": datetime.now(CN_TZ).isoformat(timespec="seconds"),
         }
-        self.calls.append(entry)
+        self._append(entry)
         self._entries[cache_key] = entry
         if not self.budget.try_consume(tool):
-            entry["status"] = "budget_exhausted"
-            return None
+            if reserve_ok and tool == "web_search" and self.budget.left["reserve"]:
+                self.budget.left["reserve"] -= 1
+                entry["reserve"] = True
+            else:
+                entry["status"] = "budget_exhausted"
+                return None
         timeout = tool_timeout(self.remaining(), self.limits)
         if timeout <= 1:
             entry["status"] = "no_time_left"
@@ -538,6 +646,8 @@ class WebTool:
         try:
             async with asyncio.timeout(timeout):
                 result = await work(timeout)
+            if tool == "image_search" and not result:
+                status = "no_results"
             known_cost = getattr(result, "cost_cny", None)
             accounting = result
         except TimeoutError:
@@ -563,7 +673,7 @@ class WebTool:
                 cost_cny=reserved if known_cost is None else known_cost,
                 responses=1,
                 channel=channel,
-                service="search" if tool == "web_search" else "fetch",
+                service="search" if tool in ("web_search", "image_search") else "fetch",
                 google_queries=getattr(accounting, "google_queries", None),
             )
             listed = getattr(accounting, "list_cost", None)
@@ -596,6 +706,7 @@ class WebTool:
                 and c["status"] != "dedup"
                 and c["status"] != "budget_exhausted"
             ),
+            "image_searches": sum(r.task == "image_search" for r in self.records),
             "reads": sum(
                 1
                 for c in self.calls
@@ -623,9 +734,9 @@ class WebTool:
     def blocks(self) -> list[str]:
         return [item.render(self.sources) for item in self.evidence]
 
-    def tool_result(self, call_start: int) -> str:
+    def tool_result(self, call_start: int, *, calls=None) -> str:
         """Only the evidence associated with this invocation, including cache hits."""
-        calls = self.calls[call_start:]
+        calls = self.calls[call_start:] if calls is None else calls
         ids = {i for call in calls for i in call.get("evidence_ids", [])}
         material = render_evidence([e for e in self.evidence if e.id in ids], self.sources)
         statuses = [
@@ -639,6 +750,9 @@ class WebTool:
         )
 
     def _evidence(self, kind, source_ids, content, entry, *, query="", limit=3000, truncated=False):
+        if any(e.id in entry.get("evidence_ids", ()) and e.source_ids == tuple(source_ids)
+               and e.kind == kind for e in self.evidence):
+            return
         item = Evidence(
             len(self.evidence) + 1,
             kind,
@@ -675,20 +789,34 @@ class WebTool:
             return route(op)
         return self.client, getattr(self.client, "fallback_client", None)
 
-    async def search(self, query: str) -> list[dict] | None:
+    async def search(self, query: str, *, image=None) -> list[dict] | None:
         query = " ".join(str(query).split())[:128]
         primary, fallback = self._route("search") if self.client is not None else (None, None)
         if not query or primary is None:
             return None
-        results = await self._search(query, primary, supplement=False)
-        if not results and fallback is not None:
-            return await self._search(query, fallback, supplement=False)
+        if image and getattr(primary, "provider_name", "") != "gemini_search":
+            self._append({"name": "web_search", "status": "visual_unavailable"})
+            return None
+        results = await self._search(query, primary, supplement=False, image=image)
+        entry = self._entries.get(("web_search", query), {})
+        if (
+            not results
+            and fallback is not None
+            and not image
+            and entry.get("status")
+            not in (None, "budget_exhausted", "disabled", "no_time_left", "budget_cny")
+        ):
+            return await self._search(query, fallback, supplement=False, reserve_ok=True)
         return results
 
-    async def _search(self, query: str, client: Any, *, supplement: bool) -> list[dict] | None:
+    async def _search(
+        self, query: str, client: Any, *, supplement: bool, image=None, reserve_ok=False
+    ) -> list[dict] | None:
         backend = getattr(client, "provider_name", "deepseek_web")
         # The main backend keeps plain query keys; other backends get their own dedup key.
         key = query if client is self._route("search")[0] else f"{backend}:{query}"
+        if image:
+            key = ("visual", key, hashlib.sha256(image).digest())
         args = {"query": query, "backend": backend}
         if supplement:
             args["supplement"] = True
@@ -700,12 +828,16 @@ class WebTool:
         if quota is not None and estimate is not None and client.channel == quota.channel:
             # B3: reserve no query fee while the free monthly quota covers the estimate.
             price = estimate(quota.remaining())
+        if image and estimate is not None:
+            free = quota.remaining() if quota and client.channel == quota.channel else 0
+            price = estimate(free, image=True)
         results = await self._call(
             "web_search",
             key,
             args,
-            lambda t: client.search(query, t),
+            lambda t: client.search(query, t, image=image) if image else client.search(query, t),
             billed=True,
+            reserve_ok=reserve_ok,
             price=price,
             model=backend,
             channel=getattr(client, "channel", None),
@@ -734,6 +866,30 @@ class WebTool:
         if answer:
             self._evidence("search_summary", source_ids, answer, entry, query=query)
         return results
+
+    async def image_search(self, query, image=None, region=None):
+        if isinstance(self.client, WebBackends):
+            client, _ = self.client.route("image")
+        else:
+            client = (
+                self.client
+                if hasattr(self.client, "image_search")
+                else getattr(self.client, "fetcher", None)
+            )
+        if not hasattr(client, "image_search"):
+            return None
+        key = (query, hashlib.sha256(image).digest() if image else None, tuple(region or ()))
+        return await self._call(
+            "image_search",
+            key,
+            {"backend": "deepseek_web"},
+            lambda t: client.image_search(
+                query, image, region, self.limits.image_search_results, t
+            ),
+            billed=True,
+            channel=client.channel,
+            model_id="deepseek-web-tools",
+        )
 
     async def supplement_search(self, query: str, reason: str) -> dict | None:
         """D-18: one Gemini search that supplements the main (DeepSeek) search.
@@ -799,7 +955,7 @@ class WebTool:
         try:
             check_url(url)
         except UnsafeUrl as exc:
-            self.calls.append({"name": "web_fetch", "status": f"refused:{exc.kind}", "url": url})
+            self._append({"name": "web_fetch", "status": f"refused:{exc.kind}", "url": url})
             return None
         parts = urlsplit(url)
         if (
@@ -885,7 +1041,7 @@ class WebTool:
         ref = bilibili_video_ref(target) if target else None
         if ref is None:
             if target:
-                self.calls.append({"name": "bilibili_video_info", "status": "not_a_video"})
+                self._append({"name": "bilibili_video_info", "status": "not_a_video"})
             return None
         key, value = ref
         if self._seen("bilibili_video_info", value):

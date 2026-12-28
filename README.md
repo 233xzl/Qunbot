@@ -2,10 +2,17 @@
 
 Qunbot 是一个 QQ 群聊机器人后端，支持 OneBot v11 和 Milky。Qunbot 负责群聊上下文、模型调用、搜索、显式教学和回复发送。每个群可以继承全局配置，也可以单独指定人设、模型和每日预算。
 
-当前包版本为 **0.8.1**。下载和升级步骤见下文，各版本变化见[更新日志](CHANGELOG.md)。运行 `uv run --locked qunbot --version` 可查看本地版本号。
+当前包版本为 **0.9.0**。运行 `uv run --locked qunbot --version` 可查看本地版本号。
 
-- **[自动化消息](docs/AUTOMATION.md)** 默认关闭。管理台可编辑定时文字和插件任务，按群管理运行授权、查看筛选结果与投递回执。手动预览不会发到群里。正式任务可发送文字和图片，需分别开启 Agent 发送、自动化发送和任务正式模式。
-- **[群画像与记忆](docs/GROUP-MEMORY.md)** 默认关闭。支持一次性生成群背景、管理员主动维护、近期话题、成员画像按需读取和本人即时纠错。
+[部署 WebUI](#一条命令部署-webui) · [接入 QQ](#接入-qq) · [后台升级](#后台部署与升级) · [更新日志](CHANGELOG.md)
+
+| 想做什么 | 从哪里开始 |
+| --- | --- |
+| 调整模型、群权限和预算 | [管理台手册](docs/ADMIN-UI.md) · [配置说明](docs/CONFIGURATION.md) · [配置示例](config/settings.example.toml) |
+| 了解 Bot 能看到哪些图片和文件 | [当前媒体输入能力](#媒体输入) |
+| 管理群简介、近期话题和成员印象 | [记忆配置](docs/CONFIGURATION.md#群画像与记忆)，默认关闭 |
+| 预览定时消息、授权插件和查看投递回执 | [自动化消息](docs/AUTOMATION.md)，默认关闭。手动预览不会发到群里 |
+| 检查安装 | [离线验证](#离线验证) · [合成回放](docs/SYNTHETIC-CASES.md) |
 
 ## 一条命令部署 WebUI
 
@@ -41,7 +48,7 @@ Windows 安装完成后，可用仓库内的 `.\qunbot.cmd` 代替 `uv run qunbo
 
 升级到 0.8.0 前，请先备份实例数据库和配置。若旧版本启用过长期记忆且没有显式设置 `memory.db_path`，请核对[旧记忆库位置与恢复步骤](docs/CONFIGURATION.md#memory-recovery)。
 
-**已开启记忆的实例请留意行为变化。** 群背景首次生成后由管理员主动维护。回答模型可在本人明确自述或纠正时按需查档并更新画像。设置 `memory.searches = 0` 可关闭对话中的记忆读写，保留群简介和后台提炼。锁定单个成员可阻止后台和对话改写该画像。详见[配置说明](docs/CONFIGURATION.md)。
+**当前开发版的记忆行为。** 群简介只自动初始化一次，后续由管理员维护。话题用本地统计，成员印象在实际问答中通过工具按需更新。日常群聊不再触发定时模型提炼。设置 `memory.searches = 0` 可关闭对话中的记忆读写并保留群简介。锁定单个成员可阻止 Bot 改写该画像。详见[配置说明](docs/CONFIGURATION.md)。
 
 更新代码并执行 `uv sync --locked` 后，用一条命令重启该实例。
 
@@ -79,6 +86,17 @@ Windows 安装完成后，可用仓库内的 `.\qunbot.cmd` 代替 `uv run qunbo
 分群人设、模型和预算在“群个性化”配置。详见[管理台手册](docs/ADMIN-UI.md)和[配置说明](docs/CONFIGURATION.md)。
 
 无人值守前台运行可使用 `uv run qunbot --serve --settings data/my-agent/config-history`，由宿主的服务管理器处理进程重启。管理台模式和前台模式一次只运行一个引擎。`group-agent` 保留为兼容命令，Python 导入名为 `group_agent`。
+
+## 媒体输入
+
+| 群里的内容 | Bot 当前能读取的内容 |
+| --- | --- |
+| 提问或直接引用中的普通图片 | 直接附上 1–2 张。多图、合并转发和上下文图片可通过 [`read_images`](docs/CONFIGURATION.md) 按需查看。动图默认取首帧，按群开启后可查看多帧。 |
+| QQ 头像 | 默认可按需查看提问人、提问中明确 @ 的成员、Bot 和本群头像。 |
+| 图片出处 | 按群启用 DeepSeek 文字搜图、以图搜图及来源核对。核实截图内容可启用 Gemini 带图联网。 |
+| QQ 视频、语音和群文件 | 按群开启后，Gemini 可读取提问及直接引用中的短视频、语音、PDF 和 Office 文件。B 站链接另行读取标题、简介、封面等信息。 |
+
+除头像查看外，新增媒体能力默认关闭。见[分群授权](docs/CONFIGURATION.md#头像搜图和附件权限)和[工具预算](docs/CONFIGURATION.md#工具预算)。
 
 ## 离线验证
 

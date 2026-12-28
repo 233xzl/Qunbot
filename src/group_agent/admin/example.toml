@@ -168,6 +168,7 @@ price_output = 2.25
 # fallback = "deepseek_official"
 
 [web]
+image_search = "deepseek"  # permitted backend, requires runtime.image_searches > 0. "" disables.
 # Gemini search and URL-context requests each carry only one built-in tool.
 # The DeepSeek endpoint below is the fallback for failed/empty searches or page reads.
 provider = "deepseek"
@@ -237,6 +238,22 @@ user_queue = 4
 web_searches = 3
 web_reads = 5
 image_reads = 8
+# Per-group overrides: [group_profiles."<id>".runtime]. Feature flags are 0/1.
+avatar_self = 1
+avatar_others = 1
+image_searches = 0
+image_search_results = 5
+send_search_image = 0
+visual_search = 0
+media_video = 0
+media_audio = 0
+media_documents = 0
+media_gif = 0
+media_max_mb = 20
+media_video_seconds = 60
+media_audio_seconds = 180
+search_reserve = 1
+tool_concurrency = 3
 tool_timeout_seconds = 25
 finish_reserve_seconds = 30
 degrade_ratio = 0.9
@@ -277,7 +294,8 @@ searches = 3
 reads = 5
 
 # Group background profiles, member impressions and long-term memories (memory.py).
-# Off by default: extracts periodically in the background when enough new messages arrive.
+# Initialize the group summary once. Member impressions come from answer tools.
+# interval_minutes controls local coverage checks. min_messages is retained for compatibility.
 [memory]
 enabled = false
 db_path = "data/memory/memory.sqlite3"

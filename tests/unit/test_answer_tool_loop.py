@@ -127,22 +127,55 @@ def test_unavailable_or_degraded_answers_have_no_tools(tmp_path, mode):
     )
 
 
-def test_answer_tools_share_budget_and_dedup_across_model_rounds(tmp_path):
-    case, web, count = text_only_case(tmp_path), FakeWeb(), []
-    plan = [
-        ("web_search", {"query": "a"}),
-        ("web_search", {"query": "a"}),
-        ("web_search", {"query": "b"}),
-        ("read_url", {"url": "https://example.com/1"}),
-        ("read_url", {"url": "https://example.com/2"}),
-    ]
+def test_answer_allows_ten_tools_and_final_answer_on_eighth_request(tmp_path):
+    web, rounds = FakeWeb(), []
 
     def answer(messages, info):
-        count.append(1)
-        i = len(count) - 1
-        if i < len(plan):
-            name, args = plan[i]
-            return response(ToolCallPart(name, args, str(i)))
+        i = len(rounds)
+        rounds.append({p.tool_call_id for p in returns(messages)})
+        if i == 7:
+            assert not info.function_tools
+            return response(TextPart("材料齐全。"))
+        parts = [ToolCallPart("read_url", {"url": f"https://example.com/page/{i}"}, f"r{i}")]
+        if i < 3:
+            parts.append(ToolCallPart("web_search", {"query": f"q{i}"}, f"s{i}"))
+        return ModelResponse(parts=parts, usage=USAGE)
+
+    cfg = live_config(
+        tmp_path,
+        lambda: FunctionModel(answer),
+        lambda: decision_model(CHAT),
+        answer_tools=True,
+        web_client=web,
+        answer_thinking="LOW",
+        time_rule=False,
+    )
+    # Raise only the per-tool read allowance to exercise the outer loop limits.
+    _, _, record = run_loop(text_only_case(tmp_path), cfg, RuntimeLimits(web_reads=7))
+    assert record["answer"] == "材料齐全。" and not record["answer_fallback_used"]
+    assert len(rounds) == 8
+    for i, received in enumerate(rounds):
+        assert received == {f"r{j}" for j in range(i)} | {f"s{j}" for j in range(min(i, 3))}
+    assert web.queries == ["q0", "q1", "q2"] and len(web.fetched) == 7
+
+
+def test_answer_tools_share_budget_and_dedup_across_model_rounds(tmp_path):
+    case, web, count = text_only_case(tmp_path), FakeWeb(), []
+    def answer(messages, info):
+        count.append({t.name for t in info.function_tools})
+        if len(count) == 1:
+            return ModelResponse(parts=[
+                ToolCallPart("web_search", {"query": query}, str(i))
+                for i, query in enumerate(("a", "a", "b"))
+            ], usage=USAGE)
+        if len(count) == 2:
+            assert count[-1] == {"read_url"}
+            assert "budget_exhausted" in returns(messages)[-1].content
+            return ModelResponse(parts=[
+                ToolCallPart("read_url", {"url": f"https://example.com/{i}"}, f"r{i}")
+                for i in (1, 2)
+            ], usage=USAGE)
+        assert not count[-1]
         assert "budget_exhausted" in returns(messages)[-1].content
         return response(TextPart("已取得的证据足够。"))
 

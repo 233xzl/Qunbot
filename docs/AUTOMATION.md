@@ -1,6 +1,6 @@
 # 自动化消息设计
 
-开发版已接入定时任务、群快照、受信插件、模型预算、图片渲染和主动发送。生产开关默认关闭。[任务清单](../tasklist.md#自动化消息)记录验收范围。
+开发版已接入定时任务、群快照、受信插件、模型预算、图片渲染和主动发送。生产开关默认关闭。
 
 ## 主人指令
 
@@ -272,7 +272,7 @@ summary_only = [{ bot = "BOT", group = "G1", purpose = "example:task_id" }]
 
 ### A7 群上下文
 
-[宿主](../src/group_agent/automation/host.py) 在任务执行期间提供 `await ctx.groups.get_context(group_id)`。[数据适配器](../src/group_agent/automation/groups.py) 按本机时钟、账号、群、插件和任务读取 [M7 快照](GROUP-MEMORY.md#m7群级快照契约)。插件只拿到群简介、长期兴趣、动态话题、版本和时间字段。
+[宿主](../src/group_agent/automation/host.py) 在任务执行期间提供 `await ctx.groups.get_context(group_id)`。[数据适配器](../src/group_agent/automation/groups.py) 按本机时钟、账号、群、插件和任务读取群级快照。插件只拿到群简介、长期兴趣、动态话题、版本和时间字段。
 
 1. 受信插件在 `PluginManifest` 中声明 `capabilities=("groups.read",)`。内置定时文字无需此权限。
 2. 管理员在同一任务下设置 `groups = ["G1", "G2"]` 和 `context_groups = ["G1"]`。后者默认空，必须是前者的无重复子集。任务可以向两个群提交预览，但只能读取 G1。运行时授权来自发布配置，历史任务记录不能恢复授权。

@@ -30,12 +30,12 @@ const descriptions = {
   overview: "了解群聊 Agent 的运行状态、用量与近期活动。",
   requests: "查看每次请求的状态、耗时与调用记录。",
   persona: "塑造回答风格。应用后，新请求使用新的人格与提示词。",
-  profiles: "按群设置提示词、模型用途、搜索与网页读取次数和每日限额。",
+  profiles: "按群调整人格、回答模型、预算和工具权限。",
   models: "管理模型连接、调用参数与回答角色。",
-  search: "设置搜索和网页读取，以及每次请求的工具预算。",
+  search: "设置联网、头像和附件权限，调整每次请求的工具限额。",
   policy: "设置群聊访问范围、并发与回复策略。",
   budget: "调整每日消费上限、降级阈值与计费参数。",
-  memory: "查看、手工修正与锁定各群背景画像、群友印象及长期记忆，或立即触发增量提炼。",
+  memory: "查看、手工修正与锁定各群背景画像、群友印象及长期记忆，或初始化群简介。",
   automation: "配置任务和目标群，预览消息并核对正式投递回执。",
   storage: "查看数据库占用，预览保留策略和创建数据库快照。",
   system: "管理连接凭据、配置版本与实例设置。",
@@ -363,7 +363,7 @@ function bindRequests() {
             try {
               detail = JSON.parse(d.detail) || {};
             } catch {}
-            diagnostic = `<details class="diagnostic"><summary>运行诊断</summary><p>配置版本 ${esc(detail.config_revision || "未记录")} · 路线 ${esc(d.route || "—")} · 预算来源 ${esc({ group: "本群", global: "全局" }[detail.budget_scope] || "—")}</p><p>群配置 ${esc(detail.group_overrides?.join("、") || "继承全局")} · 错误 ${esc(d.error_kind || "无")}</p>${d.usage.length ? d.usage.map((x) => `<p>${esc(x.model)} · ${esc(x.task || x.service || "调用")} · ${costText(x.cost_cny)}</p>`).join("") : ""}</details>`;
+            diagnostic = `<details class="diagnostic"><summary>运行诊断</summary><p>配置版本 ${esc(detail.config_revision || "未记录")} · 路线 ${esc(d.route || "—")} · 预算来源 ${esc({ group: "本群", global: "全局" }[detail.budget_scope] || "—")}</p><p>群配置 ${esc(detail.group_overrides?.join("、") || "继承全局")} · 错误 ${esc(d.error_kind || "无")}</p>${runDetails(detail.live)}${d.usage.length ? d.usage.map((x) => `<p>${esc(x.model)} · ${esc(x.task || x.service || "调用")} · ${costText(x.cost_cny)}</p>`).join("") : ""}</details>`;
           }
           modal(
             "请求详情",
@@ -551,17 +551,29 @@ async function render() {
     if (version !== renderVersion) return;
     const prof = detail.profile || {};
     const ext = detail.extraction || {};
+    const initialized = !!(detail.profile || detail.brief?.active || detail.brief?.pending || detail.brief?.past?.length);
+    const initStatus = (status) => ({
+      ok: "群简介已生成", already_initialized: "已有群背景或审核记录", init_pending: "初始化已开始，若中断可手动重试",
+      init_empty: "模型返回空简介，可手动重试", init_changed: "归档或权限已变更，请重新检查",
+      insufficient_sample: "归档样本不足", budget_capped: "今日初始化预算已用完",
+      disabled: "需先启用记忆和文字归档", group_disabled: "该群已停用或停采", no_model: "未配置模型",
+      "init_error:timeout": "模型请求超时，可手动重试",
+      "init_error:format": "模型返回的简介格式不完整，未保存，可手动重试",
+      "init_error:budget": "模型预算不足，请检查费用额度",
+      "init_error:provider": "模型服务请求失败，请检查服务后重试",
+      "init_error:setup": "模型初始化失败，请检查模型配置和凭据",
+    })[status] || (status?.startsWith("init_error:") ? "初始化失败，可手动重试" : "等待检查");
     const cats = { event: "重要事件", meme: "群梗/黑话", preference: "习惯偏好", rule: "群规约定", other: "其他" };
     content.innerHTML =
       panel(
-        "选择群聊与提炼状态",
-        `<div class="toolbar"><select id="mem-group">${groups.map((g) => `<option value="${esc(g.group_id)}" ${g.group_id === memoryGroup ? "selected" : ""}>${esc(g.name)} (${esc(g.group_id)})</option>`).join("")}</select><span class="badge ${detail.enabled ? "green" : ""}">${detail.enabled ? "已启用记忆" : "未启用自动提炼"}</span><span class="muted">上次提炼：${esc(time(ext.last_run_at))} · 游标 #${esc(ext.last_seq || 0)} · 状态：${esc(ext.last_status || "未运行")}</span><button id="mem-extract" class="secondary" ${detail.engine_running ? "" : "disabled"}>立即提炼一次</button></div>${ext.last_status === "ok" && ext.last_summary ? `<p class="muted">${esc(ext.last_summary)}</p>` : ""}${detail.engine_running ? "" : '<p class="muted">提示：引擎未运行时仍可查看和手工修改记忆；启动引擎后可触发自动/立即提炼。</p>'}`,
+        "选择群聊与初始化状态",
+        `<div class="toolbar"><select id="mem-group">${groups.map((g) => `<option value="${esc(g.group_id)}" ${g.group_id === memoryGroup ? "selected" : ""}>${esc(g.name)} (${esc(g.group_id)})</option>`).join("")}</select><span class="badge ${detail.enabled ? "green" : ""}">${detail.enabled ? "已启用记忆" : "未启用记忆"}</span><span class="muted">${initialized ? "已有群背景或审核记录" : esc(initStatus(ext.last_status))}</span><button id="mem-extract" class="secondary" ${detail.enabled && detail.engine_running && !initialized ? "" : "disabled"}>检查并初始化群简介</button></div>${detail.engine_running ? "" : '<p class="muted">引擎未运行，可查看和编辑已有记忆。</p>'}`,
       ) +
       briefPanel(detail) +
-      '<p class="muted">启用记忆和回答工具且查询次数大于 0 时，Bot 可在对话中按提问人自述更新本人的摘要和标签。锁定成员画像后，后台和对话都不能改写该画像。</p>' +
+      '<p class="muted">Bot 可按需查档，根据当前和最近几轮提问者的互动更新印象。锁定后仅管理员可改写。日常群聊不触发后台画像提炼，长期事实由管理员维护。</p>' +
       panel(
         "群背景画像",
-        `<p class="muted">样本充足且从未保存过群背景或生成过审核草稿时，记忆提炼会初始化一次。之后由管理员编辑或确认新简介，立即提炼也不会覆盖。</p><form id="mem-profile-form"><label class="field">群背景概述<textarea id="mem-p-summary" rows="3">${esc(prof.summary || "")}</textarea></label><div class="grid2"><label class="field">常聊话题<input id="mem-p-topics" value="${esc(prof.topics || "")}"></label><label class="field">群风与黑话<input id="mem-p-style" value="${esc(prof.style_notes || "")}"></label></div><label class="field">管理台补充说明（自动提炼不会覆盖）<textarea id="mem-p-manual" rows="2">${esc(prof.manual_notes || "")}</textarea></label><div class="toolbar"><label><input type="checkbox" id="mem-p-locked" ${prof.locked ? "checked" : ""}> 锁定群画像（暂停生成与采纳简介草稿）</label><button type="submit" class="primary">保存群画像</button></div></form>`,
+        `<p class="muted">样本充足且从未保存过群背景或生成过审核草稿时，自动调用模型初始化一次，之后由管理员编辑或确认新简介。手动检查达标时也会消耗模型预算。</p><form id="mem-profile-form"><label class="field">群背景概述<textarea id="mem-p-summary" rows="3">${esc(prof.summary || "")}</textarea></label><div class="grid2"><label class="field">常聊话题<input id="mem-p-topics" value="${esc(prof.topics || "")}"></label><label class="field">群风与黑话<input id="mem-p-style" value="${esc(prof.style_notes || "")}"></label></div><label class="field">管理台补充说明<textarea id="mem-p-manual" rows="2">${esc(prof.manual_notes || "")}</textarea></label><div class="toolbar"><label><input type="checkbox" id="mem-p-locked" ${prof.locked ? "checked" : ""}> 锁定群画像（暂停生成与采纳简介草稿）</label><button type="submit" class="primary">保存群画像</button></div></form>`,
       ) +
       panel(
         "长期记忆条目",
@@ -586,7 +598,7 @@ async function render() {
       try {
         $("#mem-extract").disabled = true;
         const r = await api("memory/" + encodeURIComponent(memoryGroup) + "/extract", {});
-        toast(r.ok ? `提炼完成：${r.status}（处理 ${r.processed || 0} 条）` : `未执行：${r.status || r.error}`);
+        toast(initStatus(r.status));
         rerender();
       } catch (e) {
         toast(e.message);
@@ -618,7 +630,7 @@ async function render() {
       ).join("");
       modal(
         existing ? "编辑记忆条目" : "新增记忆条目",
-        `<label class="field">分类<select id="f-cat">${Object.entries(cats).map(([k, v]) => `<option value="${k}" ${f.category === k ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></label><label class="field">关联成员<select id="f-subj">${memberOpts}</select></label><label class="field">记忆内容<textarea id="f-content" rows="3">${esc(f.content || "")}</textarea></label><label><input type="checkbox" id="f-locked" ${f.locked ? "checked" : ""}> 锁定该记忆（自动提炼不覆盖/不淘汰）</label>`,
+        `<label class="field">分类<select id="f-cat">${Object.entries(cats).map(([k, v]) => `<option value="${k}" ${f.category === k ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></label><label class="field">关联成员<select id="f-subj">${memberOpts}</select></label><label class="field">记忆内容<textarea id="f-content" rows="3">${esc(f.content || "")}</textarea></label><label><input type="checkbox" id="f-locked" ${f.locked ? "checked" : ""}> 锁定该记忆（保留条目）</label>`,
         async () => {
           const sel = $("#f-subj");
           const opt = sel.selectedOptions[0];
@@ -771,7 +783,11 @@ function field(path, value, definition = {}) {
     isNum = typeof value === "number" || /^(int|float)/.test(type);
   const data = esc(JSON.stringify(path));
   let input;
-  if (isBool)
+  if (path.join(".") === "web.image_search")
+    input = `<select data-path="${data}" id="${id}"><option value="deepseek" ${value === "deepseek" ? "selected" : ""}>DeepSeek</option><option value="" ${value === "" ? "selected" : ""}>停用</option></select>`;
+  else if (path[0] === "runtime" && mediaLimits[key] === 1)
+    input = `<select data-path="${data}" data-kind="number" id="${id}">${mediaOptions(value)}</select>`;
+  else if (isBool)
     input = `<select data-path="${data}" data-kind="bool" id="${id}"><option value="true" ${value ? "selected" : ""}>${esc(settingsText.t("common.on"))}</option><option value="false" ${!value ? "selected" : ""}>${esc(settingsText.t("common.off"))}</option></select>`;
   else if (settingsText.enums[key]) {
     const options = key === "gateway_protocol" ? settingsText.enums[key] : [
@@ -782,6 +798,116 @@ function field(path, value, definition = {}) {
     input = `<input data-path="${data}" data-kind="${isArray ? "array" : isNum ? "number" : "text"}" id="${id}" ${isNum ? 'type="number" step="any"' : ""} value="${esc(isArray ? (value || []).join(", ") : value)}" placeholder="${isArray ? "多个值用逗号分隔" : "未设置"}">`;
   return `<div class="field"><label for="${id}">${esc(settingsText.label(path))}</label>${input}<small>${esc([settingsText.t("help." + settingsText.key(path)), settingsText.t("apply." + definition.apply)].filter(Boolean).join(" · "))}${Object.hasOwn(cfg.overrides, path.join(".")) ? " · " + esc(settingsText.t("common.override")) : ""}</small></div>`;
 }
+const mediaLimits = {
+  "avatar_self": 1,
+  "avatar_others": 1,
+  "image_searches": 5,
+  "image_search_results": 10,
+  "send_search_image": 1,
+  "visual_search": 1,
+  "media_video": 1,
+  "media_audio": 1,
+  "media_documents": 1,
+  "media_gif": 1,
+  "media_max_mb": 50,
+  "media_video_seconds": 600,
+  "media_audio_seconds": 1800,
+  "search_reserve": 1,
+  "tool_concurrency": 6
+};
+const mediaKeys = [
+  "avatar_self", "avatar_others", "image_searches", "send_search_image",
+  "visual_search", "media_gif", "media_audio", "media_video", "media_documents",
+];
+const positiveMedia = new Set(["tool_concurrency", "media_max_mb", "media_video_seconds", "media_audio_seconds", "image_search_results"]);
+const toolKeys = [
+  "web_searches", "web_reads", "image_reads",
+  ...Object.keys(mediaLimits).filter(key => !mediaKeys.includes(key)),
+];
+const timeoutKeys = ["tool_timeout_seconds", "finish_reserve_seconds"];
+const thresholds = ["degrade_ratio", "cap_ratio"];
+const separateRuntime = new Set([...mediaKeys, ...toolKeys, ...timeoutKeys, ...thresholds]);
+
+function foldSettings(title, fields, help = "", stacked = false) {
+  return `<details class="settings-fold"><summary>${esc(title)}<small></small></summary>` +
+    (help ? `<p class="muted">${esc(help)}</p>` : "") +
+    `<div class="${stacked ? "" : "grid2"}">${fields.join("")}</div></details>`;
+}
+
+function updateOverrideCount(box) {
+  if (!box) return;
+  const count = [...box.querySelectorAll("[data-profile]")].filter(el => el.value !== "").length;
+  box.querySelector("summary small").textContent = count ? `本群覆盖 ${count} 项` : "继承全局";
+}
+
+function settingsFields(group, keys) {
+  return keys.map(key => {
+    const def = cfg.schema[group][key];
+    return field([group, key], cfg.data[group]?.[key] ?? def.default, def);
+  });
+}
+
+function policyEditor() {
+  const fields = (group, keys) => settingsFields(group, keys);
+  const more = (group, excluded) =>
+    settingsFields(group, Object.keys(cfg.schema[group]).filter(key => !excluded.includes(key)));
+  const grid = items => `<div class="grid2">${items.join("")}</div>`;
+  const limits = Object.keys(cfg.schema.runtime).filter(key => !separateRuntime.has(key));
+  const serve = ["gateway_protocol", "live_send", "owner_control", "processing_reaction"];
+  return section("identity", "身份与访问") +
+    panel("提问与回答",
+      grid([...fields("agent", ["decision_mode", "answer_thinking", "answer_tool_loop", "answer_same_model_retry"]),
+        ...fields("budgets", ["deadline_seconds", "context_messages"])]) +
+      foldSettings("并发、队列与发送频率", fields("runtime", limits))) +
+    panel("会话、归档与记忆",
+      grid(["session", "archive", "memory"].flatMap(group => fields(group, ["enabled"]))) +
+      foldSettings("会话时长与上下文压缩", more("session", ["enabled"])) +
+      foldSettings("归档保留与历史查询", more("archive", ["enabled"])) +
+      foldSettings("记忆用量、初始化与存储", more("memory", ["enabled", "min_messages"]))) +
+    panel("QQ 与消息采集",
+      grid([...fields("serve", serve), ...fields("collection", ["disabled_groups"])]) +
+      foldSettings("同步、表情与回复设置", more("serve", serve)) +
+      foldSettings("图片下载与缓存", more("collection", ["disabled_groups"])));
+}
+
+function searchEditor() {
+  const web = cfg.data.web || {};
+  const main = web.search != null ? ["search", "search_fallback", "fetch", "fetch_fallback"]
+    : ["search_provider", "gemini_model", "gemini_url_context", "deepseek_fallback"];
+  const more = Object.keys(cfg.schema.web).filter(key => !main.includes(key));
+  return section("agent", "联网开关", ["web_enabled"]) +
+    panel("头像、搜图与附件",
+      `<p class="muted">设置各群的默认权限，单个群可在“群个性化”中覆盖。</p>` +
+      `<div class="grid2">${settingsFields("runtime", mediaKeys).join("")}</div>`) +
+    panel("搜索设置",
+      `<div class="grid2">${settingsFields("web", main).join("")}</div>` +
+      foldSettings("工具次数、并发与附件限制", settingsFields("runtime", [...toolKeys, ...timeoutKeys])) +
+      foldSettings("服务连接、计价与高级选项", settingsFields("web", more)));
+}
+
+function mediaOptions(value) {
+  return [0, 1].map(n => `<option value="${n}" ${n === value ? "selected" : ""}>${n ? "开启" : "关闭"}</option>`).join("");
+}
+
+function runDetails(live) {
+  if (!live) return "";
+  const reasons = {request_limit:"最后一轮", tool_limit:"函数额度用完", batch_limit:"整批超额", time_reserve:"预留回答时间", tools_exhausted:"无可用工具"};
+  const names = {search:"网页搜索", read:"网页阅读", reserve:"备用搜索", image:"搜图", image_reads:"读图", history_search:"群历史搜索", history_read:"群历史阅读", memory:"记忆查阅"};
+  const left = Object.entries(live.remaining_tools || {}).map(([key, n]) => (names[key] || key) + " " + n);
+  const calls = (live.calls || []).filter(c => c.stage === "answer" && c.rounds?.length);
+  return calls.map(c => {
+    const rounds = c.rounds.map(r => `第${r.index}轮 · ${r.calls} 次函数调用${r.rejected ? " · 拒绝 " + r.rejected : ""} · 剩余 ${r.remaining_s}s`);
+    return `<p>${esc(c.model)} · ${esc(c.latency_s)}s · ${esc(reasons[c.finish_reason] || c.finish_reason || c.status)} ${esc(c.error || "")} ${esc(c.failure_phase || "")}</p><p>${rounds.map(esc).join("<br>")}</p>`;
+  }).join("") +
+    (live.answer_source ? `<p>回答模型 ${esc(live.answer_source)}${live.answer_fallback_used ? "（已回退）" : ""}</p>` : "") +
+    (left.length ? `<p>剩余额度 · ${esc(left.join("、"))}</p>` : "") +
+    (live.web?.attempts || []).map(attempt => {
+      const label = [attempt.name, attempt.backend, attempt.reserve ? "备用额度" : "", attempt.status, attempt.cached_status].filter(Boolean).join(" · ");
+      return `<p>${esc(label)}${attempt.latency_s != null ? " · " + esc(attempt.latency_s) + "s" : ""}</p>`;
+    }).join("") +
+    (live.tools?.length ? `<p>工具 · ${esc(live.tools.join("、"))}</p>` : "");
+}
+
 function section(group, title, keys) {
   const values = cfg.data[group] || {},
     defs = cfg.schema[group] || {};
@@ -873,100 +999,61 @@ function profileEditor() {
     const enabled = profile.enabled === true;
     const scoped = (section, key) =>
       `data-profile="${esc(gid)}" data-section="${section}" data-key="${key}"`;
-    const fields = [];
-    for (const key of ["answer", "decision", "fallback", "memory"]) {
-      const value = profile.model_roles?.[key];
-      const inherited =
-        roles[key] ||
-        (key === "fallback"
-          ? "deepseek"
-          : key === "memory"
-            ? roles.decision || roles.answer || "gemini"
-            : key === "decision"
-              ? roles.answer || "gemini"
-              : "gemini");
-      fields.push(
-        `<label class="field">${esc(settingsText.label(["model_roles", key]))}<select ${scoped("model_roles", key)}><option value="">继承全局 · ${esc(inherited)}</option>${aliases.map((id) => `<option ${value === id ? "selected" : ""} value="${esc(id)}">本群 · ${esc(id)}</option>`).join("")}</select></label>`,
-      );
-    }
-    fields.push(`<p class="muted">${esc(settingsText.t("group.tool_budget_help"))}</p>`);
-    for (const key of ["web_searches", "web_reads", "image_reads"]) {
-      const inherited = cfg.data.runtime?.[key] ?? cfg.schema.runtime[key].default;
-      const hint = settingsText.t("group.inherit_count").replace("{count}", inherited);
-      fields.push(
-        `<label class="field">${esc(settingsText.label(["runtime", key]))}<input type="number" min="0" step="1" ${scoped("runtime", key)} value="${esc(profile.runtime?.[key] ?? "")}" placeholder="${esc(hint)}"></label>`,
-      );
-    }
-    fields.push(`<p class="muted">${esc(settingsText.t("group.admit_help"))}</p>`);
-    for (const key of ["group_admit_max", "group_admit_window_minutes"]) {
-      const inherited = cfg.data.runtime?.[key] ?? cfg.schema.runtime[key].default;
-      const hint = settingsText.t("group.inherit_value").replace("{value}", inherited);
-      fields.push(
-        `<label class="field">${esc(settingsText.label(["runtime", key]))}<input type="number" min="${key === "group_admit_max" ? 0 : 1}" step="1" ${scoped("runtime", key)} value="${esc(profile.runtime?.[key] ?? "")}" placeholder="${esc(hint)}"></label>`,
-      );
-    }
-    {
-      const inherited = cfg.data.session?.enabled ?? cfg.schema.session.enabled.default;
-      const value = profile.session?.enabled;
-      const opt = (v, text) =>
-        `<option value="${v}" ${String(value ?? "") === v ? "selected" : ""}>${esc(text)}</option>`;
-      fields.push(
-        `<label class="field">${esc(settingsText.label(["session", "enabled"]))}<select data-bool="1" ${scoped("session", "enabled")}>${opt("", `继承全局 · ${inherited ? settingsText.t("common.on") : settingsText.t("common.off")}`)}${opt("true", settingsText.t("common.on"))}${opt("false", settingsText.t("common.off"))}</select></label>`,
-      );
-      for (const key of ["idle_minutes", "max_tokens"]) {
-        const base = cfg.data.session?.[key] ?? cfg.schema.session[key].default;
-        const hint = settingsText.t("group.inherit_value").replace("{value}", base);
-        fields.push(
-          `<label class="field">${esc(settingsText.label(["session", key]))}<input type="number" min="1" step="1" ${scoped("session", key)} value="${esc(profile.session?.[key] ?? "")}" placeholder="${esc(hint)}"></label>`,
-        );
+    const inherit = (text) => `<option value="">继承全局 · ${esc(text)}</option>`;
+    const label = (section, key, control) =>
+      `<label class="field">${esc(settingsText.label([section, key]))}${control}</label>`;
+    const role = (key) => {
+      const inherited = roles[key] || (key === "fallback" ? "deepseek"
+        : key === "memory" ? roles.decision || roles.answer || "gemini" : roles.answer || "gemini");
+      return label("model_roles", key,
+        `<select ${scoped("model_roles", key)}>${inherit(inherited)}${aliases.map((id) =>
+          `<option value="${esc(id)}" ${profile.model_roles?.[key] === id ? "selected" : ""}>本群 · ${esc(id)}</option>`
+        ).join("")}</select>`);
+    };
+    const setting = (section, key, min = 1, max = null) => {
+      const inherited = cfg.data[section]?.[key] ?? cfg.schema[section][key].default;
+      const value = profile[section]?.[key] ?? "";
+      const data = scoped(section, key);
+      if (key === "enabled" || max === 1) {
+        const bool = key === "enabled";
+        const options = [false, true].map(on => {
+          const v = bool ? on : Number(on);
+          return `<option value="${v}" ${value === v ? "selected" : ""}>${on ? "开启" : "关闭"}</option>`;
+        }).join("");
+        return label(section, key, `<select ${bool ? 'data-bool="1"' : ""} ${data}>${inherit(inherited ? "开启" : "关闭")}${options}</select>`);
       }
-      const mode = profile.session?.compaction ?? "";
-      const baseMode = cfg.data.session?.compaction ?? cfg.schema.session.compaction.default;
-      const modeOpt = (v, text) =>
-        `<option value="${v}" ${mode === v ? "selected" : ""}>${esc(text)}</option>`;
-      fields.push(
-        `<label class="field">${esc(settingsText.label(["session", "compaction"]))}<select ${scoped("session", "compaction")}>${modeOpt("", `继承全局 · ${settingsText.t("option." + baseMode, baseMode)}`)}${settingsText.enums.compaction.map((v) => modeOpt(v, settingsText.t("option." + v, v))).join("")}</select></label>`,
-      );
-    }
-    {
-      const inherited = cfg.data.archive?.enabled ?? cfg.schema.archive.enabled.default;
-      const value = profile.archive?.enabled;
-      const opt = (v, text) =>
-        `<option value="${v}" ${String(value ?? "") === v ? "selected" : ""}>${esc(text)}</option>`;
-      fields.push(
-        `<label class="field">${esc(settingsText.label(["archive", "enabled"]))}<select data-bool="1" ${scoped("archive", "enabled")}>${opt("", `继承全局 · ${inherited ? settingsText.t("common.on") : settingsText.t("common.off")}`)}${opt("true", settingsText.t("common.on"))}${opt("false", settingsText.t("common.off"))}</select></label>`,
-      );
-      const days = cfg.data.archive?.retention_days ?? cfg.schema.archive.retention_days.default;
-      fields.push(
-        `<label class="field">${esc(settingsText.label(["archive", "retention_days"]))}<input type="number" min="1" max="3650" step="1" ${scoped("archive", "retention_days")} value="${esc(profile.archive?.retention_days ?? "")}" placeholder="${esc(settingsText.t("group.inherit_value").replace("{value}", days))}"></label>`,
-      );
-    }
-    {
-      const inherited = cfg.data.memory?.enabled ?? cfg.schema.memory.enabled.default;
-      const value = profile.memory?.enabled;
-      const opt = (v, text) =>
-        `<option value="${v}" ${String(value ?? "") === v ? "selected" : ""}>${esc(text)}</option>`;
-      fields.push(
-        `<label class="field">${esc(settingsText.label(["memory", "enabled"]))}<select data-bool="1" ${scoped("memory", "enabled")}>${opt("", `继承全局 · ${inherited ? settingsText.t("common.on") : settingsText.t("common.off")}`)}${opt("true", settingsText.t("common.on"))}${opt("false", settingsText.t("common.off"))}</select></label>`,
-      );
-      for (const key of ["interval_minutes", "min_messages"]) {
-        const base = cfg.data.memory?.[key] ?? cfg.schema.memory[key].default;
-        const hint = settingsText.t("group.inherit_value").replace("{value}", base);
-        fields.push(
-          `<label class="field">${esc(settingsText.label(["memory", key]))}<input type="number" min="5" step="1" ${scoped("memory", key)} value="${esc(profile.memory?.[key] ?? "")}" placeholder="${esc(hint)}"></label>`,
-        );
+      if (key === "compaction") {
+        const mode = v => settingsText.t("option." + v, v);
+        return label(section, key, `<select ${data}>${inherit(mode(inherited))}${settingsText.enums.compaction.map(v =>
+          `<option value="${esc(v)}" ${v === value ? "selected" : ""}>${esc(mode(v))}</option>`
+        ).join("")}</select>`);
       }
-    }
-    for (const key of Object.keys(cfg.schema.prompts)) {
+      return label(section, key, `<input type="number" min="${min}" ${max ? 'max="' + max + '"' : ""} step="1" ${data} value="${esc(value)}" placeholder="继承全局 · ${esc(inherited)}">`);
+    };
+    const runtime = key => setting("runtime", key, positiveMedia.has(key) ? 1 : 0, mediaLimits[key]);
+    const prompt = key => {
       const value = profile.prompts?.[key] || "";
       const inherited = cfg.prompts[key] || cfg.prompt_defaults[key] || "";
-      fields.push(
-        `<label class="field">${esc(settingsText.label(["prompts", key]))} · ${value ? "本群覆盖" : "继承全局"}<textarea ${scoped("prompts", key)} placeholder="${esc(inherited)}">${esc(value)}</textarea></label>`,
-      );
-    }
-    fields.push(
-      `<label class="field">${esc(settingsText.label(["group_profiles", gid, "daily_cost_cny"]))}<input type="number" step="any" min="0" ${scoped("", "daily_cost_cny")} value="${esc(profile.daily_cost_cny)}" placeholder="仅使用全局预算"></label>`,
-    );
+      return `<label class="field">${esc(settingsText.label(["prompts", key]))} · ${value ? "本群覆盖" : "继承全局"}<textarea ${scoped("prompts", key)} placeholder="${esc(inherited)}">${esc(value)}</textarea></label>`;
+    };
+    const daily = `<label class="field">${esc(settingsText.label(["group_profiles", gid, "daily_cost_cny"]))}<input type="number" step="any" min="0" ${scoped("", "daily_cost_cny")} value="${esc(profile.daily_cost_cny)}" placeholder="仅使用全局预算"></label>`;
+    const fields = [
+      `<div class="grid2">${role("answer")}${daily}</div>`,
+      prompt("persona"),
+      foldSettings("头像、搜图与附件", mediaKeys.map(runtime), settingsText.t("group.tool_budget_help")),
+      foldSettings("群会话、归档与记忆", [
+        setting("session", "enabled"), setting("session", "idle_minutes"),
+        setting("session", "max_tokens"), setting("session", "compaction"),
+        setting("archive", "enabled"), setting("archive", "retention_days", 1, 3650),
+        setting("memory", "enabled"), setting("memory", "interval_minutes", 5),
+      ]),
+      foldSettings("提问频率与工具限额", [
+        runtime("group_admit_max"), setting("runtime", "group_admit_window_minutes"),
+        ...toolKeys.map(runtime),
+      ], settingsText.t("group.admit_help")),
+      foldSettings("判断、备用与记忆模型", ["decision", "fallback", "memory"].map(role)),
+      foldSettings("其他提示词", Object.keys(cfg.schema.prompts).filter(k => k !== "persona").map(prompt), "", true),
+    ];
     html += panel(
       groupLabel(row),
       `<label><input type="checkbox" ${scoped("", "enabled")} ${enabled ? "checked" : ""}> ${esc(settingsText.t("group_profiles.*.enabled"))}</label>${enabled ? '<p class="muted">清空字段即可恢复继承。</p>' + fields.join("") : ""}`,
@@ -996,6 +1083,7 @@ function bindProfiles() {
     }
     if (page === "profiles") await navigate("profiles");
   };
+  document.querySelectorAll(".settings-fold").forEach(updateOverrideCount);
   document.querySelectorAll("[data-profile]").forEach(
     (el) =>
       (el.onchange = () => {
@@ -1009,12 +1097,13 @@ function bindProfiles() {
         if (el.type === "checkbox") target[key] = el.checked;
         else if (!el.value.trim()) delete target[key];
         else if (el.dataset.bool) target[key] = el.value === "true";
-        else if (el.type === "number") target[key] = Number(el.value);
+        else if (section === "runtime" || el.type === "number") target[key] = Number(el.value);
         else target[key] = el.value;
         if (["runtime", "session", "archive", "memory"].includes(section) && !Object.keys(target).length)
           delete profile[section];
         changed();
-        if (key === "enabled") renderEditor();
+        updateOverrideCount(el.closest(".settings-fold"));
+        if (!section && key === "enabled") renderEditor();
         else if (section === "prompts")
           el.parentNode.firstChild.textContent = `${settingsText.label(["prompts", key])} · ${target[key] ? "本群覆盖" : "继承全局"}`;
       }),
@@ -1036,41 +1125,13 @@ function renderEditor() {
     html += '<button id="add-prompt" class="secondary">＋ 添加提示词</button>';
   }
   if (page === "models") html = providerPage();
-  if (page === "search")
-    html =
-      section("agent", "联网开关", ["web_enabled"]) +
-      section("web", "搜索与读取") +
-      section("runtime", "工具预算", [
-        "web_searches",
-        "web_reads",
-        "image_reads",
-        "tool_timeout_seconds",
-        "finish_reserve_seconds",
-      ]);
-  if (page === "policy")
-    html =
-      section("identity", "身份与访问") +
-      section("budgets", "请求上下文", [
-        "deadline_seconds",
-        "context_messages",
-      ]) +
-      section("runtime", "运行策略") +
-      section("session", "群会话") +
-      section("archive", "群聊归档") +
-      section("memory", "长期记忆与群画像") +
-      section("agent", "回答策略", [
-        "decision_mode",
-        "answer_thinking",
-        "answer_tool_loop",
-        "answer_same_model_retry",
-      ]) +
-      section("serve", "QQ 与发送策略") +
-      section("collection", "消息与媒体采集");
+  if (page === "search") html = searchEditor();
+  if (page === "policy") html = policyEditor();
   if (page === "budget")
     html =
       '<div class="notice">每日上限针对普通用户。达到上限后主人仍可调用；修改预算保留已有消费与预留。</div>' +
       section("budgets", "每日预算", ["daily_cost_cny"]) +
-      section("runtime", "降级与停止阈值", ["degrade_ratio", "cap_ratio"]) +
+      section("runtime", "降级与停止阈值", thresholds) +
       section("billing", "账单与计价");
   if (page === "system")
     html =
@@ -1126,7 +1187,7 @@ function renderEditor() {
         try {
           const path = JSON.parse(el.dataset.path);
           let v = el.value;
-          if (v === "") {
+          if (v === "" && path.join(".") !== "web.image_search") {
             let target = cfg.data;
             for (const key of path.slice(0, -1)) target = target[key] ??= {};
             delete target[path.at(-1)];

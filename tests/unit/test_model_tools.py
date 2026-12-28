@@ -116,7 +116,7 @@ def test_loop_limits_stop_repeating_model(limits, expected):
     with pytest.raises(ModelCallError) as err:
         asyncio.run(model.generate("a", "i", ["p"], 5, tools=[work], **limits))
     assert err.value.record.error == "UsageLimitExceeded"
-    assert len(calls) == expected and len(tools) <= limits.get("max_tool_calls", 8)
+    assert len(calls) == expected and len(tools) <= limits.get("max_tool_calls", expected)
     assert model.ledger.pending == 0
 
 

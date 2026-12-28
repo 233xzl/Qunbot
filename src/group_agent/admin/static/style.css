@@ -342,6 +342,24 @@ summary {
   color: #858d9c;
   padding: 10px 0;
 }
+.settings-fold {
+  margin-top: 0;
+  border-top: 1px solid #e8ebf0;
+}
+.settings-fold > summary {
+  color: #364052;
+  font-weight: 500;
+  padding: 14px 0;
+}
+.settings-fold > summary small {
+  float: right;
+  color: #687386;
+  font-weight: 400;
+}
+.settings-fold > .grid2 {
+  gap: 0 16px;
+  margin-top: 6px;
+}
 .action-bar {
   position: sticky;
   bottom: 14px;

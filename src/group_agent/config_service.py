@@ -32,6 +32,8 @@ from .config import (
     WebSpec,
     MODELS_SCALARS,
     GROUP_RUNTIME_KEYS,
+    MEDIA_LIMITS,
+    POSITIVE_LIMITS,
     _whole,
     parse_session,
     parse_archive,
@@ -101,7 +103,7 @@ GROUPS = {
 RETIRED_KEYS = {"serve": {"owner_command_send"}}  # the owner's `#新版` command (0.5.0)
 LATE_RUNTIME_DEFAULTS = {
     key: getattr(RuntimeLimits(), key)
-    for key in ("group_admit_window_minutes", "group_admit_max", "image_reads")
+    for key in ("group_admit_window_minutes", "group_admit_max", "image_reads", *MEDIA_LIMITS)
 }
 CONNECTION_KEYS = {
     "protocol",
@@ -202,7 +204,14 @@ def validate_keys(data):
         runtime = profile.get("runtime", {})
         _keys(runtime, GROUP_RUNTIME_KEYS, f"{path}.runtime")
         for key in runtime:
-            _whole(runtime, key, 0, f"{path}.runtime", minimum=0)
+            _whole(
+                runtime,
+                key,
+                0,
+                f"{path}.runtime",
+                minimum=int(key in POSITIVE_LIMITS),
+                maximum=MEDIA_LIMITS.get(key),
+            )
         if runtime.get("group_admit_window_minutes") == 0:
             raise ConfigError(f"{path}.runtime.group_admit_window_minutes: expected at least 1")
         parse_session(profile.get("session", {}), f"{path}.session", SessionSpec())
@@ -479,6 +488,8 @@ def build_bundle(data: dict, path: Path, overrides=None) -> ConfigBundle:
     from .gemini_search import SEARCH_PROMPT
 
     effective_data = plain(settings)
+    if settings.web.image_search == "deepseek":
+        effective_data["web"].pop("image_search", None)  # preserve older digests
     if "automation" not in data:
         effective_data.pop("automation")  # retain pre-automation published digests
     else:

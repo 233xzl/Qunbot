@@ -17,7 +17,31 @@ GROUP_TOOL_LIMITS = {"web_searches", "web_reads", "image_reads"}
 # requests per `group_admit_window_minutes`; 0 = no limit.
 GROUP_ADMIT_LIMITS = {"group_admit_window_minutes", "group_admit_max"}
 # `group_profiles.<id>.runtime` keys a group may override (whole numbers >= 0).
-GROUP_RUNTIME_KEYS = GROUP_TOOL_LIMITS | GROUP_ADMIT_LIMITS
+MEDIA_LIMITS = {
+    "avatar_self": 1,
+    "avatar_others": 1,
+    "image_searches": 5,
+    "image_search_results": 10,
+    "send_search_image": 1,
+    "visual_search": 1,
+    "media_video": 1,
+    "media_audio": 1,
+    "media_documents": 1,
+    "media_gif": 1,
+    "media_max_mb": 50,
+    "media_video_seconds": 600,
+    "media_audio_seconds": 1800,
+    "search_reserve": 1,
+    "tool_concurrency": 6,
+}
+POSITIVE_LIMITS = {
+    "image_search_results",
+    "tool_concurrency",
+    "media_max_mb",
+    "media_video_seconds",
+    "media_audio_seconds",
+}
+GROUP_RUNTIME_KEYS = GROUP_TOOL_LIMITS | GROUP_ADMIT_LIMITS | set(MEDIA_LIMITS)
 
 
 class ConfigError(ValueError):
@@ -430,6 +454,7 @@ class WebSpec:
     search_fallback: str = ""
     fetch: str = "deepseek"
     fetch_fallback: str = ""
+    image_search: str = "deepseek"
 
 
 @dataclass(frozen=True)
@@ -867,6 +892,10 @@ def _web(data: dict) -> WebSpec:
     if not isinstance(credentials_model, str) or not credentials_model.strip():
         raise ConfigError("web.gemini_credentials_model: expected a model alias")
     bindings = _web_bindings(data, table)
+    images = table.get("image_search", default.image_search)
+    if images not in ("", "deepseek"):
+        raise ConfigError("web.image_search: expected 'deepseek' or ''")
+    bindings["image_search"] = images
     return WebSpec(
         provider,
         key_env,
@@ -938,7 +967,14 @@ def parse_settings(data: dict, path: Path) -> Settings:
     defaults = RuntimeLimits()
     runtime_values = {
         k: (
-            _whole(runtime, k, getattr(defaults, k), "runtime", minimum=0)
+            _whole(
+                runtime,
+                k,
+                getattr(defaults, k),
+                "runtime",
+                minimum=int(k in POSITIVE_LIMITS),
+                maximum=MEDIA_LIMITS.get(k),
+            )
             if k in GROUP_RUNTIME_KEYS
             else _number(
                 runtime,

@@ -1,4 +1,4 @@
-"""Synthetic periodic memory updates. No external calls."""
+"""One-time background initialization. No external calls."""
 
 from contextlib import closing
 from dataclasses import replace
@@ -11,19 +11,14 @@ from pydantic_ai.usage import RequestUsage
 import pytest
 
 from group_agent.config import Collection, MemorySpec, ModelCredentials
-from group_agent.group_snapshot import SnapshotScope
-from group_agent.group_topics import HOUR, TopicIndex
-from group_agent.contracts import Message
-from group_agent.memory import MemoryExtractor, MemoryStore, MemoryTools
+from group_agent.group_topics import HOUR
+from group_agent.memory import MemoryExtractor, MemoryStore, _cn_day
 from group_agent.models import Ledger
 from group_agent.store import Store
 from test_group_review import seed
 from test_memory import _model_spec
 from test_memory_evidence import Lab, NOW
 from test_session import prompt_text
-
-SCOPE = SnapshotScope("BOT", "G", "test")
-
 
 class Updates(Lab):
     def __init__(self, store, memory):
@@ -35,11 +30,12 @@ class Updates(Lab):
             memory=MemorySpec(enabled=True, min_messages=5),
         )
         self.memory = memory
-        self.topics = TopicIndex(self.index)
         self.calls = []
         self.before_return = lambda: None
         self.output = {
             "group_summary": "长期讨论编程与开源工具",
+            "group_topics": "软件开发、开源",
+            "group_style_notes": "交流技术经验",
             "members": [
                 {
                     "member_ref": "M1",
@@ -87,7 +83,7 @@ def lab():
 async def test_provider_factory_returns_one_model_and_batch_closes_client(lab, monkeypatch):
     from unittest.mock import AsyncMock
 
-    lab.burst()
+    seed(lab.con, "BOT", NOW, group="G")
     lab.extractor.model_builder = None
     creds = ModelCredentials("https://example.invalid", "test")
     monkeypatch.setattr("group_agent.memory.load_model_credentials", lambda *_: creds)
@@ -100,12 +96,12 @@ async def test_provider_factory_returns_one_model_and_batch_closes_client(lab, m
 
     monkeypatch.setattr("group_agent.memory.build_pai_model", build)
     result = await lab.extractor.run_once()
-    assert result[0]["members_changed"] == 1
+    assert result[0]["group_changed"]
     model.client.aio.aclose.assert_awaited_once()
 
 
 async def test_provider_init_failure_records_status_and_keeps_cursor(lab, monkeypatch):
-    lab.burst()
+    seed(lab.con, "BOT", NOW, group="G")
     lab.extractor.model_builder = None
 
     def fail(*args):
@@ -113,34 +109,60 @@ async def test_provider_init_failure_records_status_and_keeps_cursor(lab, monkey
 
     monkeypatch.setattr("group_agent.memory.load_model_credentials", fail)
     result = await lab.run()
-    assert result["error"] == "ModelCallError"
+    assert result["status"] == "init_error:setup"
     state = lab.memory.extraction_status("G")
-    assert state["last_status"] == "error:ModelCallError"
+    assert state["last_status"] == "init_error:setup"
     assert state["last_seq"] == 0
-    assert (await lab.run())["status"] == "interval_wait"
+    lab.now += 2 * 86400
+    assert (await lab.run())["status"] == "manual_retry"
+
+
+@pytest.mark.parametrize("failure", ["format", "timeout", "provider", "budget"])
+async def test_initialization_has_one_request_and_safe_failure_status(lab, failure):
+    seed(lab.con, "BOT", NOW, group="G")
+    seen = []
+
+    async def respond(messages, info):
+        seen.append([tool.name for tool in info.output_tools])
+        if failure == "timeout":
+            raise TimeoutError("private details")
+        if failure == "provider":
+            raise RuntimeError("private details")
+        return ModelResponse(parts=[ToolCallPart("submit_memory", {"group_summary": "不完整"})])
+
+    lab.extractor.model_builder = lambda *_: FunctionModel(respond)
+    if failure == "budget":
+        lab.extractor.ledger = Ledger(0.0000001)
+    result = await lab.run(manual=True)
+    assert result["status"] == f"init_error:{failure}"
+    assert lab.memory.extraction_status("G")["last_status"] == result["status"]
+    assert not lab.memory.get_group_profile("G")
+    assert (await lab.run())["status"] == "manual_retry"
+    assert seen == ([] if failure == "budget" else [["submit_memory"]])
 
 
 async def test_initialization_is_once_even_with_manual_extraction(lab):
     seed(lab.con, "BOT", NOW, group="G")
     lab.burst()
+    lab.output["new_facts"] = [{"content": "不应新增"}]
+    lab.output["recent_topics"] = [{"topic": "Gemini", "evidence_refs": ["E1"]}]
+    lab.memory.upsert_member_profile("G", "p0", summary="原有印象")
     first = await lab.run()
-    assert first["group_changed"] and first["members_changed"] == 1
+    assert first["group_changed"] and first["processed"] == 120
     assert "<initial_sample>" in lab.calls[0]
-    assert "敏感昵称" not in lab.calls[0]
+    assert all(s not in lab.calls[0] for s in ("敏感昵称", "原有印象", "<chat_batch>", "近期话题词表"))
+    assert lab.memory.get_members("G", ["p0"])[0]["summary"] == "原有印象"
+    assert not lab.memory.list_facts("G")
     original = lab.memory.get_group_profile("G")
     assert original["summary"] == lab.output["group_summary"]
-    lab.output["group_summary"] = "一次热点"
     lab.now += 10 * 86400
     lab.burst("later")
-    assert not (await lab.run())["group_changed"]
-    assert "<initial_sample>" not in lab.calls[-1]
-    lab.burst("manual")
-    assert not (await lab.run(manual=True))["group_changed"]
+    assert (await lab.run())["status"] == "already_initialized"
+    assert (await lab.run(manual=True))["status"] == "already_initialized"
     assert lab.memory.get_group_profile("G") == original
     assert lab.memory.upsert_group_profile("G", summary="管理员更新", source="manual")
-    assert lab.memory.get_group_profile("G")["summary"] == "管理员更新"
-    assert (await lab.run(manual=True))["status"] == "no_new_messages"
-    assert len(lab.calls) == 3
+    assert (await lab.extractor.run_once())[0]["status"] == "already_initialized"
+    assert len(lab.calls) == 1
 
 
 @pytest.mark.parametrize("reason", ["too_few", "blocked", "saved", "archive_off", "edited"])
@@ -158,128 +180,78 @@ async def test_cannot_initialize_against_policy_or_admin_intent(lab, reason):
             "G", summary="人工", source="manual"
         )
     result = await lab.run()
-    assert not result["group_changed"]
+    assert not result.get("group_changed")
     assert (lab.memory.get_group_profile("G") or {}).get("summary", "") == (
         "人工" if reason == "edited" else ""
     )
-    assert result["members_changed"] == 1
+    assert not lab.memory.list_member_profiles("G")
+    assert len(lab.calls) == int(reason == "edited")
 
 
-async def test_model_impression_correction_and_noop(lab):
-    lab.burst()
-    assert (await lab.run())["members_changed"] == 1
-    first = lab.memory.get_members("G", ["p0"])[0]
-    assert first["tags"] == "摄影"
-    lab.burst("dup")
-    assert (await lab.run())["status"] == "interval_wait"
-    lab.now += 4 * HOUR
-    assert (await lab.run())["members_changed"] == 0
-    assert lab.memory.get_members("G", ["p0"])[0] == first
-    lab.add("correct", "其实我只是借用相机，平时画画", user="p0", t=lab.now)
-    lab.output["members"][0].update(basis="correction", summary="平时画画", tags="")
-    assert (await lab.run(True))["members_changed"] == 1
-    row = lab.memory.get_members("G", ["p0"])[0]
-    assert row["summary"] == "平时画画" and row["tags"] == ""
-    assert "成员更新 1 人" in lab.memory.extraction_status("G")["last_summary"]
-
-
-@pytest.mark.parametrize("case", ["conflict", "unknown", "other", "uncertain", "locked", "edit"])
-async def test_unsupported_updates_do_not_create_admin_work(lab, case):
-    lab.burst()
-    candidate = lab.output["members"][0]
-    if case == "conflict":
-        lab.output["members"].append(dict(candidate, summary="不喜欢摄影"))
-    if case == "unknown":
-        candidate["evidence_refs"] = ["E99"]
-    if case == "other":
-        candidate["evidence_refs"] = ["E2"]
-    if case == "uncertain":
-        candidate["basis"] = "uncertain"
-    if case == "locked":
-        lab.memory.upsert_member_profile("G", "p0", summary="锁定", locked=True)
-    if case == "edit":
-        lab.before_return = lambda: lab.memory.upsert_member_profile("G", "p0", summary="手改")
-    lab.output["new_facts"] = [
-        {"category": "preference", "content": "偏好", "evidence_refs": ["E1"]},
-        {"member_ref": "M99", "content": "错误指代", "evidence_refs": ["E1"]},
-    ]
-    result = await lab.run()
-    assert result["skipped"] == (4 if case == "conflict" else 3)
-    assert not result["members_changed"]
-    assert not lab.memory.list_facts("G")
-    assert all(row["summary"] in ("手改", "锁定") for row in lab.memory.list_member_profiles("G"))
-    assert len(lab.calls) == 1
-
-
-@pytest.mark.parametrize("case", ["recalled", "collection", "block"])
+@pytest.mark.parametrize("case", ["recalled", "collection", "block", "archive", "memory"])
 async def test_policy_and_source_rechecked_before_applying(lab, case):
-    lab.burst()
+    seed(lab.con, "BOT", NOW, group="G")
 
     def change():
         if case == "recalled":
-            lab.store.revoke("BOT", "G", "m0", "p0")
+            lab.con.execute("DELETE FROM archive WHERE group_id='G'")
         elif case == "collection":
             lab.cfg = replace(lab.cfg, collection=Collection(disabled_groups=frozenset({"G"})))
+        elif case == "block":
+            lab.cfg = replace(lab.cfg, blocked_users=frozenset({"member0"}))
+        elif case == "archive":
+            lab.cfg = replace(lab.cfg, archive=replace(lab.cfg.archive, enabled=False))
         else:
-            lab.cfg = replace(lab.cfg, blocked_users=frozenset({"p0"}))
+            lab.cfg = replace(lab.cfg, memory=MemorySpec(enabled=False))
 
     lab.before_return = change
-    assert (await lab.run())["status"] == "batch_changed"
+    assert (await lab.run())["status"] == "init_changed"
+    assert not lab.memory.get_group_profile("G")
     assert not lab.memory.list_member_profiles("G")
-    assert lab.memory.extraction_status("G")["last_seq"] == 0
 
 
-async def test_model_topics_use_source_time_not_extraction_time(lab):
-    lab.topics.prepare(NOW)
+async def test_coverage_checks_are_local_and_manual_initialization_respects_budget(lab):
     lab.burst()
-    lab.output["recent_topics"] = [
-        {"topic": "Gemini", "evidence_refs": ["E1", "E2", "E3", "E3", "E404"]},
-        {"topic": "私有昵称", "evidence_refs": ["E1", "E2"]},
-    ]
-    lab.now += 6 * HOUR
-    assert (await lab.run())["topics_added"] == 3
+    assert (await lab.run())["status"] == "insufficient_sample"
+    seed(lab.con, "BOT", NOW, group="G")
+    assert (await lab.run())["status"] == "interval_wait"
+    lab.con.execute(
+        "INSERT INTO usage_ledger(day, created_at, provider, model, task, cost_cny) "
+        "VALUES (?, ?, 'test', 'test', 'memory_extract', 2.0)", (_cn_day(NOW), NOW)
+    )
+    assert (await lab.run(manual=True))["status"] == "budget_capped"
+    assert not lab.calls
+    lab.now += 24 * HOUR
+    assert (await lab.run())["status"] == "ok"
     assert len(lab.calls) == 1
 
-    def snap(at):
-        return lab.topics.snapshot(at, scope=SCOPE).value
 
-    assert not snap(lab.now - 1).dynamic_topics
-    current = snap(lab.now)
-    assert [(s.topic, s.strength) for s in current.dynamic_topics] == [("Gemini", 0.5)]
-    assert not current.long_term_topics and "私有" not in current.model_dump_json()
-    assert not snap(NOW + 72 * HOUR).dynamic_topics
-    lab.store.revoke("BOT", "G", "m0", "p0")
-    lab.store.revoke("BOT", "G", "m1", "p1")
-    assert not snap(lab.now).dynamic_topics
-    assert lab.con.execute("SELECT count(*) FROM archive_topic_annotations").fetchone()[0] == 1
+async def test_empty_response_waits_for_explicit_retry(lab):
+    seed(lab.con, "BOT", NOW, group="G")
+    lab.output["group_summary"] = ""
+    assert (await lab.run())["status"] == "init_empty"
+    lab.now += 24 * HOUR
+    assert (await lab.run())["status"] == "manual_retry"
+    lab.output["group_summary"] = "开发群"
+    assert (await lab.run(manual=True))["status"] == "ok"
+    assert len(lab.calls) == 2
 
 
-async def test_unprepared_topics_are_not_enabled_by_extraction(lab):
-    lab.burst()
-    lab.output["recent_topics"] = [{"topic": "Gemini", "evidence_refs": ["E1", "E2"]}]
-    assert (await lab.run())["topics_added"] == 0
-    assert not lab.topics.prepared()
-    assert "近期话题词表" not in lab.calls[0]
-
-
-@pytest.mark.parametrize("during_call", [True, False])
-async def test_old_extraction_cannot_overwrite_live_correction(lab, during_call, monkeypatch):
-    monkeypatch.setattr("group_agent.memory.time.time", lambda: NOW + 1)
-    lab.burst()
-    lab.memory.upsert_member_profile("G", "p0", summary="在学摄影", now=NOW - 10)
-    question = Message(
-        "BOT", "G", "correction", "p0", ({"type": "text", "data": {"text": "我现在只画画了"}},)
+async def test_only_opted_in_groups_initialize_and_restarts_are_free(lab):
+    for group in ("G", "other"):
+        seed(lab.con, "BOT", NOW, group=group)
+    lab.cfg = replace(
+        lab.cfg, memory=MemorySpec(enabled=False),
+        group_profiles={"G": {"enabled": True, "memory": {"enabled": True}}},
     )
-
-    def correct():
-        tools = MemoryTools(lab.memory, "G", request=question, can_update=lambda: True)
-        tools.bind({"p0": "提问人"}, "p0")
-        tools.get_member_profile("M1")
-        assert "已更新" in tools.update_member_profile("只画画了", "现在画画", "在学摄影")
-
-    if during_call:
-        lab.before_return = correct
-    else:
-        correct()
-    assert (await lab.run())["members_changed"] == 0
-    assert lab.memory.get_members("G", ["p0"])[0]["summary"] == "现在画画"
+    first = await lab.extractor.run_once()
+    assert len(first) == 1 and first[0]["group_id"] == "G" and first[0]["group_changed"]
+    assert not lab.memory.get_group_profile("other")
+    lab.now += 7 * 86400
+    restarted = MemoryExtractor(
+        store=lab.store, memory=lab.memory, settings_getter=lambda: lab.cfg,
+        ledger=Ledger(10), clock=lambda: lab.now,
+        model_builder=lambda *_: pytest.fail("initialized groups must not call the model again"),
+    )
+    assert (await restarted.run_once())[0]["status"] == "already_initialized"
+    assert len(lab.calls) == 1

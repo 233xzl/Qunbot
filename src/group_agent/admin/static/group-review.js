@@ -15,7 +15,7 @@ function briefPanel(detail) {
        <p class="muted">${active.shared ? "当前版本已向本群获授权的自动化任务共享。" : "当前版本仅供群聊回答使用。"}</p>
        <button class="secondary" data-review="${active.shared ? "unshare" : "share"}" data-version="${active.id}">${active.shared ? "停止共享简介" : "共享此版给自动化任务"}</button>
        <button class="delete" data-review="withdraw" data-version="${active.id}">撤下简介</button>`
-    : `<p>当前沿用下方群背景画像。确认简介后，回答将优先读取该简介。</p>`;
+    : `<p>${detail.profile?.summary ? "当前沿用下方群背景画像。" : "当前没有生效的群简介。"}确认简介后，回答将优先读取该简介。</p>`;
   const candidate = pending
     ? `<h4>待审 · 版本 ${esc(pending.id)}${pending.origin ? " · 来自历史版本 " + esc(pending.origin) : ""}</h4>
        <label class="field">建议写明群定位、共同兴趣与交流习惯，避免加入个人资料
@@ -37,12 +37,13 @@ function briefPanel(detail) {
   return panel("群简介审核",
     `<div id="brief-review">${current}${candidate}${history}
     <p class="muted">本地统计，不调用模型，费用为零。首次生成会备份记忆库并建立本群归档索引。
+    ${!detail.profile && !active && !pending && !past.length ? "生成草稿后将转为人工审核，即使拒绝也不再提供上方的模型初始化。若想用模型，请先在上方初始化。" : ""}
     ${locked ? "群画像已锁定，解锁后可生成和采纳。" : ""}
     ${active ? "撤下或依据失效后恢复下方群背景画像。" : ""}</p>
     <p id="brief-coverage" role="status"></p>${draft}</div>`) +
     panel("群兴趣与动态话题",
       `<p class="muted">按最近 30 个完整自然日统计长期兴趣。动态热度每 6 小时减半，72 小时后移除。</p>
-      <p class="muted">首次预览建立本群索引，仅统计建索引后实时收到的消息。预览本身不调用模型，后续记忆提炼会补充近期话题。</p>
+      <p class="muted">首次预览建立本群索引，仅统计建索引后实时收到的消息。近期话题按本地词表和发言时间统计，全程不调用模型。</p>
       <button class="secondary" id="topic-preview">更新并预览话题</button>
       <div id="topic-results" role="status"></div>`);
 }

@@ -109,6 +109,8 @@ def test_allowlist_contains_only_read_only_actions():
     assert READ_ONLY_ACTIONS == {
         "get_msg",
         "get_image",
+        "get_group_file_url",
+        "get_record",
         "get_forward_msg",
         "get_status",
         "get_login_info",

@@ -323,7 +323,7 @@ def test_primary_success_does_not_search_fallback_and_budget_stops_second_attemp
     assert asyncio.run(make_tool(client).search("q"))
     assert fallback.queries == []
     client, _ = make_client(FakeGenai(UNGROUNDED), fallback_client=fallback)
-    tool = make_tool(client, limits=RuntimeLimits(web_searches=1))
+    tool = make_tool(client, limits=RuntimeLimits(web_searches=1, search_reserve=0))
     assert asyncio.run(tool.search("q")) is None
     assert fallback.queries == [] and len(tool.records) == 1
 

@@ -174,6 +174,7 @@ class SessionView:
     answer_ids: frozenset[str]
     cutoff_time: float | None
     spec: SessionSpec
+    prior_questions: tuple[tuple[str, str], ...] = ()
     attached_images: frozenset[tuple[str, int]] = frozenset()
     archive_refs: dict[str, ArchiveSource] = field(default_factory=dict)
     archive_carry: set[ArchiveSource] = field(default_factory=set)
@@ -289,6 +290,11 @@ class SessionManager:
             answer_ids=frozenset(current.answer_ids),
             cutoff_time=current.cutoff_time,
             spec=spec,
+            prior_questions=tuple(
+                (str(t.request["user_id"]), str(t.request["message_id"]))
+                for t in current.turns
+                if "user_id" in t.request and "message_id" in t.request
+            ),
             carry=list(current.carry) if current.version == 0 else [],
         )
 

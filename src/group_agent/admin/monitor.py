@@ -47,7 +47,8 @@ def group_title(gid, directory):
 
 
 # Older ledger rows predate service tags. Only classify a recognised task.
-SERVICE = """CASE WHEN service='search' OR task IN ('web_search','search') THEN '搜索'
+SERVICE = """CASE WHEN task='image_search' THEN '搜图'
+WHEN service='search' OR task IN ('web_search','search') THEN '搜索'
 WHEN service='fetch' OR task IN ('web_fetch','fetch','bilibili_video_info') THEN '获取'
 WHEN service IN ('generate','judge') OR task IN ('answer','decision','fallback','judge','generate')
 THEN '对话' ELSE '其他' END"""

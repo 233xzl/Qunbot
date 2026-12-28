@@ -1,4 +1,4 @@
-"""Local topic index with optional batch annotations. Snapshot reads never call models."""
+"""Local topic index based on literal matches. Snapshot reads never call models."""
 
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -10,7 +10,7 @@ import unicodedata
 from .group_snapshot import GroupSnapshotV2, ScopedSnapshot, SnapshotScope, TopicSignal
 from .memory import CN_TZ
 from .memory_evidence import ArchiveEvidence, install_evidence_index
-from .topic_terms import ALIASES, topic_matches
+from .topic_terms import topic_matches
 
 HOUR = 3600
 HALF_LIFE = 6 * HOUR
@@ -95,70 +95,6 @@ class TopicIndex:
         args = (TERMS_VERSION, self.evidence.bot, self.evidence.group, start, at, at)
         return cfg, midnight, args
 
-    def record(self, at, candidates, evidence) -> int:
-        """Attach only approved vocabulary to existing live evidence, never raw model prose."""
-        if not self.prepared():
-            return 0
-        requested = defaultdict(set)
-        for candidate in candidates[:12]:
-            if candidate.topic not in ALIASES:
-                continue
-            for ref in candidate.evidence_refs:
-                if ref in evidence:
-                    row = evidence[ref]
-                    requested[row["message_id"], row["user_id"]].add(candidate.topic)
-        if not requested:
-            return 0
-        self.refresh(at)
-        cfg, _, args = self._bounds(at)
-        with self.con:
-            self.con.execute("BEGIN IMMEDIATE")
-            rows = self.con.execute(
-                "SELECT e.arrival,a.message_id,a.user_id,h.topics "
-                + _SOURCE
-                + " AND a.time>? AND a.user_id!=a.bot_id AND h.arrival IS NOT NULL "
-                "AND a.message_id IN (SELECT value FROM json_each(?))",
-                (*args, at - LIFETIME, json.dumps([mid for mid, uid in requested])),
-            )
-            additions = [
-                (row["arrival"], name, at)
-                for row in rows
-                if row["user_id"] not in cfg.blocked_users
-                for name in requested.get((row["message_id"], row["user_id"]), ())
-                if name not in json.loads(row["topics"])
-            ]
-            if not additions:
-                return 0
-            self.con.execute(
-                "CREATE TABLE IF NOT EXISTS archive_topic_annotations("
-                "arrival INTEGER, topic TEXT, recorded_at REAL, PRIMARY KEY(arrival,topic))"
-            )
-            self.con.execute(
-                "CREATE TRIGGER IF NOT EXISTS expire_annotations AFTER DELETE ON archive_evidence "
-                "BEGIN DELETE FROM archive_topic_annotations WHERE arrival=OLD.arrival; END"
-            )
-            inserted = self.con.executemany(
-                "INSERT OR IGNORE INTO archive_topic_annotations VALUES(?,?,?)", additions
-            ).rowcount
-            if self._bounds(at)[0] != cfg:
-                raise PermissionError("topic policy changed")
-            return inserted
-
-    def _annotations(self, at):
-        result = defaultdict(set)
-        if self.con.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive_topic_annotations'"
-        ).fetchone():
-            for row in self.con.execute(
-                "SELECT t.arrival,t.topic FROM archive_topic_annotations t "
-                "JOIN archive_evidence e USING(arrival) WHERE e.bot_id=? AND e.group_id=? "
-                "AND t.recorded_at>? AND t.recorded_at<=?",
-                (self.evidence.bot, self.evidence.group, at - LIFETIME, at),
-            ):
-                if row["topic"] in ALIASES:
-                    result[row["arrival"]].add(row["topic"])
-        return result
-
     def refresh(self, at: float) -> int:
         """Classify each newly eligible arrival once. An empty hit is also a result."""
         cfg, _, args = self._bounds(at)
@@ -211,15 +147,13 @@ class TopicIndex:
         if (scope.bot_id, scope.group_id) != (self.evidence.bot, self.evidence.group):
             raise PermissionError("topic scope mismatch")
         cfg, midnight, args = self._bounds(at)
-        annotations = self._annotations(at)
         rows = (
             self.con.execute(
                 "SELECT e.arrival,a.time,a.user_id,h.fingerprint,h.topics "
                 + _SOURCE
-                + " AND h.arrival IS NOT NULL AND (h.topics!='[]' OR a.user_id=a.bot_id "
-                "OR e.arrival IN (SELECT value FROM json_each(?)))"
+                + " AND h.arrival IS NOT NULL AND (h.topics!='[]' OR a.user_id=a.bot_id)"
                 " ORDER BY a.time,e.arrival",
-                (*args, json.dumps(list(annotations))),
+                args,
             ).fetchall()
             if self.prepared()
             else []
@@ -242,9 +176,8 @@ class TopicIndex:
             if user == scope.bot_id:
                 continue
             expires = min(expires, t + retention)
-            literal = set(json.loads(row["topics"]))
-            for name in literal | annotations.get(row["arrival"], set()):
-                if name in literal and t < midnight.timestamp():
+            for name in json.loads(row["topics"]):
+                if t < midnight.timestamp():
                     speakers[name].add(user)
                     days[name].add(datetime.fromtimestamp(t, CN_TZ).date())
                 if at - t < LIFETIME:

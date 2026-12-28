@@ -175,10 +175,36 @@ class LiveSender:
             self.counts["refused_already_sent"] += 1
             return SendResult("failed", None, "already_sent")
         assert row is not None
+        from .media_tools import reply_image
+
+        selected = reply_image.get()
+        segments = self.segments(row["reply_to"], row["text"])
+        options = {}
+        if selected is not None and selected.permitted():
+            import base64
+
+            segments.append(
+                {
+                    "type": "image",
+                    "data": {"file": "base64://" + base64.b64encode(selected.data).decode("ascii")},
+                }
+            )
+
+            async def guard():
+                return (
+                    self.enabled()
+                    and not (self._paused and self._paused())
+                    and self._store.allows_group_reply(row["bot_id"], row["group_id"])
+                    and selected.permitted()
+                    and not self._access.snapshot.is_blocked(row["group_id"], row["requester"])
+                )
+
+            options["before_write"] = guard
         send = asyncio.ensure_future(
             self._channel.send_group_msg(
                 row["group_id"],
-                self.segments(row["reply_to"], row["text"]),
+                segments,
+                **options,
                 timeout=self.send_timeout,
             )
         )

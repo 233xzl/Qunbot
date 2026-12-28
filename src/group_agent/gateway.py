@@ -48,6 +48,8 @@ READ_ONLY_ACTIONS = frozenset(
     {
         "get_msg",
         "get_image",
+        "get_group_file_url",
+        "get_record",
         "get_forward_msg",
         "get_status",
         "get_login_info",
@@ -768,6 +770,16 @@ class OneBotApi:
         if getattr(self.gateway, "group_scoped_ids", False):
             params["group_id"] = group_id
         return await self._dict("get_msg", params, **kw)
+
+    async def group_file_url(self, group_id, file_id):
+        data = await self._dict(
+            "get_group_file_url", {"group_id": _platform_id(group_id), "file_id": str(file_id)}
+        )
+        return data.get("url")
+
+    async def record_source(self, file):
+        data = await self._dict("get_record", {"file": str(file), "out_format": "wav"})
+        return _str_or_none(data.get("url")), _str_or_none(data.get("file"))
 
     async def get_image(self, file: str, **kw) -> ImageInfo:
         if not isinstance(file, str) or not file:

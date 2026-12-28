@@ -139,6 +139,7 @@ def _compact_record(record: dict) -> dict:
         "answer_source",
         "answer_thinking",
         "answer_attempts",
+        "remaining_tools",
         "answer_fallback_used",
         "answer_failed",
         "latency_total_s",
@@ -177,14 +178,37 @@ def _compact_record(record: dict) -> dict:
                 "failure_phase",
                 "history_input_bound",
                 "tool_result_bound",
+                "responses",
+                "rounds",
+                "finish_reason",
+                "google_queries",
             )
         }
         for c in record.get("calls") or []
     ]
     web = record.get("web") or {}
     if web:
-        keep["web"] = {k: web.get(k) for k in ("searches", "reads", "cost_cny", "statuses")}
+        keep["web"] = {
+            k: web.get(k) for k in ("searches", "reads", "image_searches", "cost_cny", "statuses")
+        }
         keep["web"]["sources"] = len(web.get("sources") or [])
+        keep["web"]["attempts"] = [
+            {
+                k: c[k]
+                for k in (
+                    "invocation",
+                    "name",
+                    "backend",
+                    "status",
+                    "reserve",
+                    "cached_status",
+                    "latency_s",
+                    "cost_cny",
+                )
+                if k in c
+            }
+            for c in web.get("calls", ())
+        ]
     if record.get("dropped_fields"):  # model-written names: count only
         keep["dropped_fields"] = len(record["dropped_fields"])
     for key in ("supplement", "subject_check"):
@@ -1145,6 +1169,17 @@ class Orchestrator(RunFlow):
         if run_tools is not None:
             await run_tools(trace, m, ToolBudget(self.limits))
 
+    def prior_question(self, trace: RunTrace, uid: str, mid: str) -> Message | None:
+        """Recheck a committed session question before using its author's words."""
+        bot, group = self.settings.bot_id, trace.group_id
+        ref = self.store.lookup(bot, group, mid)
+        if not ref or ref["user_id"] != uid or ref["revoked"] or ref["source"] != "live":
+            return None
+        row = self.store.message_row(ref["seq"])
+        if not row or row["kind"] != "chat" or row["revoked"]:
+            return None
+        return Message(bot, group, mid, uid, tuple(json.loads(row["segments"])))
+
     def can_update_member(self, trace: RunTrace, message: Message, seq: int) -> bool:
         """Only a current, original group question can authorize a profile edit."""
         if trace.run_id in self._captures or self.check(trace) is not None:
@@ -1165,6 +1200,13 @@ class Orchestrator(RunFlow):
         )
 
     def check(self, trace: RunTrace) -> str | None:
+        if checks := getattr(trace, "_media_checks", ()):
+            current = self._base_settings.runtime_for_group(
+                trace.group_id, self._base_settings.limits
+            )
+            for flag, mid, users in checks:
+                if not getattr(current, flag) or not self.forward_visible(trace, mid, set(users)):
+                    return "media_revoked"
         reason = super().check(trace)
         if reason:
             return reason
@@ -1226,7 +1268,18 @@ class Orchestrator(RunFlow):
             self.store.outbound_update(
                 record.run_id, now, scheduled_at=self._wall(record.scheduled_at)
             )
-            result = await self.publisher(record.run_id)
+            from .media_tools import reply_image
+
+            selected = getattr(trace, "_selected_image", None) if record.kind == "answer" else None
+            if selected is None:
+                result = await self.publisher(record.run_id)
+            else:
+                token = reply_image.set(selected)
+                try:
+                    result = await self.publisher(record.run_id)
+                finally:
+                    reply_image.reset(token)
+                    trace._selected_image = None
             status = getattr(result, "status", None) or "failed"
             record.state = status
             self.counts[f"{status}_{record.kind}"] += 1

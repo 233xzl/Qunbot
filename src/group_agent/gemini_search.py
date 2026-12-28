@@ -205,11 +205,11 @@ class GeminiSearchClient:
 
     ESTIMATE_QUERIES = 4  # probe maximum per search request
 
-    def search_estimate(self, free_queries: int = 0) -> float:
+    def search_estimate(self, free_queries: int = 0, *, image: bool = False) -> float:
         """Reservation per search: 4 queries (probe max) plus ~600 input tokens and the
         output cap. The queries cost nothing while `free_queries` (the account's remaining
         monthly free quota) covers all of them, else the list price (B3)."""
-        usage = Usage(input=600, output=self.max_output_tokens, requests=1)
+        usage = Usage(input=600 + (4096 if image else 0), output=self.max_output_tokens, requests=1)
         fee = (
             0.0
             if free_queries >= self.ESTIMATE_QUERIES
@@ -254,8 +254,14 @@ class GeminiSearchClient:
             ),
         )
 
-    async def search(self, query: str, timeout: float, count: int = 5) -> GroundedResults:
+    async def search(
+        self, query: str, timeout: float, count: int = 5, *, image: bytes | None = None
+    ) -> GroundedResults:
         prompt = self.search_prompt.format(query=" ".join(str(query).split())[:300])
+        if image is not None:
+            from google.genai import types
+
+            prompt = [prompt, types.Part.from_bytes(data=image, mime_type="image/jpeg")]
         response = await self._generate(prompt, timeout, self.request_config())
         usage = response_usage(response)
         answer, queries, sources = parse_grounded(response, count)
@@ -280,7 +286,7 @@ class GeminiSearchClient:
             list_currency=currency,
         )
 
-    async def _generate(self, prompt: str, timeout: float, config):
+    async def _generate(self, prompt: str | list, timeout: float, config):
         client = self._factory(timeout)
         try:
             return await client.aio.models.generate_content(

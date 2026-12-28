@@ -111,6 +111,9 @@ def _segments(items, ids, group=None, *, level=0):
             out = {"data": data.get("xml_payload", "")}
         elif kind in ("record", "video", "file"):
             out = {"file": data.get("file_name", "")}
+            for key in ("resource_id", "file_id", "file_size", "duration", "temp_url"):
+                if data.get(key) is not None:
+                    out[key] = data[key]
         else:
             # Never pass an unrecognised wire type through as a trusted OneBot segment.
             kind, out = "unknown", {}
@@ -276,6 +279,12 @@ class MilkyGateway(OneBotGateway):
         if action == "get_status":
             await self._verify()
             return {"online": True, "good": True}
+        if action == "get_group_file_url":
+            data = await self._post(
+                "get_group_file_download_url",
+                {"group_id": _number(int(p["group_id"])), "file_id": p["file_id"]},
+            )
+            return {"url": data["download_url"]}
         if action == "get_image":
             data = await self._post("get_resource_temp_url", {"resource_id": p["file"]})
             return {"url": data["url"]}
@@ -330,9 +339,14 @@ class MilkyGateway(OneBotGateway):
         if action == SEND_ACTION:
             parts = p["message"]
             kinds = [s["type"] for s in parts]
-            if kinds == ["reply", "text"]:
+            if kinds in (["reply", "text"], ["reply", "text", "image"]):
                 seq = self.ids.remote(gid, parts[0]["data"]["id"])
-                message = [{"type":"reply","data":{"message_seq":seq}}, parts[1]]
+                message = [{"type": "reply", "data": {"message_seq": seq}}, parts[1]]
+                if len(parts) == 3:
+                    uri = parts[2]["data"]["file"]
+                    if not uri.startswith("base64://"):
+                        raise ActionRefused("bad_request")
+                    message.append({"type": "image", "data": {"uri": uri, "sub_type": "normal"}})
             elif kinds == ["text"]:
                 message = parts
             elif kinds == ["image"] and parts[0]["data"]["file"].startswith("base64://"):

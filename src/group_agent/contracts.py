@@ -106,7 +106,7 @@ class FallbackModel:
                 text = await runner.run(context)
             except Exception as exc:  # CancelledError is BaseException and propagates
                 self.attempts.append((index, type(exc).__name__))
-                if getattr(exc, "reason", None) == "budget_exceeded":
+                if getattr(exc, "reason", None) in {"budget_exceeded", "model_loop_limit", "model_media_revoked"}:
                     raise
                 last = exc
                 continue

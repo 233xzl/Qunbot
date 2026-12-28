@@ -238,6 +238,8 @@ async def test_answer_instructions_match_registered_tools(
     assert names & {GREP, READ, MEM} == expected
     assert (PROFILE in names) == (MEM in expected)
     assert (UPDATE in names) == (MEM in expected)
+    if UPDATE in names:
+        assert "从互动中自然形成印象" in system and "本轮可更新成员" in user
     assert {name for name in TOOLS if name in system} == names
     assert all(name not in user for name in TOOLS - names)
     if "profile" in options:

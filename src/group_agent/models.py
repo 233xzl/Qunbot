@@ -23,7 +23,7 @@ import asyncio
 from collections import Counter
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 import inspect
 import threading
 import time
@@ -32,6 +32,14 @@ from typing import Any
 from .config import ModelSpec
 from .contracts import Context
 from .provider_adapters import build_pai_model, protocol_adapter  # noqa: F401 - public export
+
+# Per answer attempt. A single model response can request several function calls.
+ANSWER_MAX_REQUESTS = 8
+ANSWER_MAX_TOOL_CALLS = 10
+
+
+class MediaRevoked(Exception):
+    """Input authorization changed between two rounds of a question."""
 
 
 class BudgetExceeded(Exception):
@@ -321,6 +329,8 @@ class CallRecord:
     # Diagnostic input bounds for a tool loop, separate from provider usage/charges.
     history_input_bound: int = 0
     tool_result_bound: int = 0
+    rounds: list[dict] = field(default_factory=list)
+    finish_reason: str | None = None
 
     def as_dict(self) -> dict:
         data = asdict(self)
@@ -428,6 +438,8 @@ def _input_token_bound(value: Any) -> int:
     """Bound text using UTF-8 bytes; image payload bytes are not text tokens."""
     from pydantic_ai import BinaryContent
 
+    if isinstance(value, BinaryContent) and not value.media_type.startswith("image/"):
+        return (value.vendor_metadata or {}).get("qunbot_tokens", max(20000, len(value.data)))
     if isinstance(value, (BinaryContent, ImagePart)):
         # Keep the existing conservative visual allowance, independent of PNG/JPEG
         # compression. Counting repr(binary) charged the same image a second time.
@@ -557,8 +569,9 @@ class LiveModel:
         thinking_level: str | None = "default",
         *,
         tools: Sequence[Callable] = (),
-        max_requests: int = 6,
-        max_tool_calls: int = 8,
+        max_requests: int = ANSWER_MAX_REQUESTS,
+        max_tool_calls: int = ANSWER_MAX_TOOL_CALLS,
+        request_check: Callable[[], bool] | None = None,
         message_history: Sequence[Any] | None = None,
         session_out: dict | None = None,
     ) -> tuple[str, CallRecord]:
@@ -578,6 +591,7 @@ class LiveModel:
             tools=tools,
             max_requests=max_requests,
             max_tool_calls=max_tool_calls,
+            request_check=request_check,
             message_history=message_history,
             session_out=session_out,
         )
@@ -592,6 +606,8 @@ class LiveModel:
         timeout: float,
         tool_name: str = "submit",
         tool_description: str = "",
+        *,
+        max_requests: int = 6,
     ) -> tuple[Any, CallRecord]:
         from pydantic_ai import NativeOutput, PromptedOutput, ToolOutput
 
@@ -605,7 +621,9 @@ class LiveModel:
             spec = PromptedOutput(output_type)
         else:
             raise ValueError(mode)
-        return await self._run(task, mode, instructions, parts, spec, timeout)
+        return await self._run(
+            task, mode, instructions, parts, spec, timeout, max_requests=max_requests, max_tool_calls=8
+        )
 
     async def _run(
         self,
@@ -618,8 +636,9 @@ class LiveModel:
         thinking="default",
         *,
         tools=(),
-        max_requests=6,
-        max_tool_calls=8,
+        max_requests=ANSWER_MAX_REQUESTS,
+        max_tool_calls=ANSWER_MAX_TOOL_CALLS,
+        request_check=None,
         message_history=None,
         session_out=None,
     ):
@@ -646,21 +665,20 @@ class LiveModel:
             record.breaker = ticket
         outcome = "cancelled"
         try:
-            if tools or message_history or session_out is not None:
-                result = await self._call_tools(
-                    record,
-                    instructions,
-                    parts,
-                    timeout,
-                    thinking,
-                    tools,
-                    max_requests,
-                    max_tool_calls,
-                    message_history=message_history,
-                    session_out=session_out,
-                )
-            else:
-                result = await self._call(record, instructions, parts, output, timeout, thinking)
+            result = await self._call_tools(
+                record,
+                instructions,
+                parts,
+                timeout,
+                thinking,
+                tools,
+                max_requests,
+                max_tool_calls,
+                output=output,
+                request_check=request_check,
+                message_history=message_history,
+                session_out=session_out,
+            )
             outcome = "ok"
             return result
         except ModelCallError as exc:
@@ -690,12 +708,14 @@ class LiveModel:
         max_tool_calls,
         output=str,
         *,
+        request_check=None,
         message_history=None,
         session_out=None,
     ):
         """Run Pydantic AI with per-request accounting, including validation retries."""
         from pydantic_ai import Agent, BinaryContent
-        from pydantic_ai.messages import ToolReturnPart
+        from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
+        from pydantic_ai.exceptions import UsageLimitExceeded
         from pydantic_ai.models.wrapper import WrapperModel
         from pydantic_ai.usage import UsageLimits
 
@@ -710,8 +730,80 @@ class LiveModel:
         if message_history:
             record.history_input_bound = _input_token_bound(message_history)
 
+        availability = {f.__name__: f.available for f in tools if hasattr(f, "available")}
+
         class MeteredModel(WrapperModel):
             async def request(self, messages, model_settings, model_request_parameters):
+                # Keep the last request for synthesis. Reject oversized batches before
+                # Pydantic AI dispatches any functions (including profile writes).
+                while True:
+                    if len(requests) >= max_requests:
+                        raise UsageLimitExceeded("Request budget exhausted")
+                    left = limit - (time.perf_counter() - started)
+                    used = sum(r["calls"] for r in record.rounds)
+                    params = model_request_parameters
+                    if tools and output is str:
+                        active = [
+                            f
+                            for f in params.function_tools
+                            if f.name not in availability or availability[f.name]()
+                        ]
+                        if not record.finish_reason:
+                            if len(requests) >= max_requests - 1:
+                                record.finish_reason = "request_limit"
+                            elif used >= max_tool_calls:
+                                record.finish_reason = "tool_limit"
+                            elif requests and left <= min(8.0, limit * 0.2):
+                                record.finish_reason = "time_reserve"
+                            elif not active:
+                                record.finish_reason = "tools_exhausted"
+                        if record.finish_reason:
+                            active = []
+                            messages = [
+                                *messages,
+                                ModelRequest(
+                                    parts=[
+                                        UserPromptPart(
+                                            "本轮工具已关闭。请直接根据现有材料回答，证据不足时说明缺口。"
+                                        )
+                                    ]
+                                ),
+                            ]
+                        params = replace(params, function_tools=active)
+                    step = {
+                        "index": len(requests) + 1,
+                        "calls": 0,
+                        "remaining_s": round(max(0.0, left), 2),
+                    }
+                    record.rounds.append(step)
+                    response = await self.paid_request(messages, model_settings, params)
+                    calls = response.tool_calls
+                    if not tools or output is not str or not calls:
+                        return response
+                    if record.finish_reason:
+                        step["rejected"] = len(calls)
+                        raise UsageLimitExceeded("Tool call after final request")
+                    if used + len(calls) <= max_tool_calls:
+                        step["calls"] = len(calls)
+                        return response
+                    record.finish_reason = "batch_limit"
+                    step["rejected"] = len(calls)
+                    messages = [
+                        *messages,
+                        response,
+                        ModelRequest(
+                            parts=[
+                                ToolReturnPart(
+                                    c.tool_name,
+                                    "整批超出额度，未执行。",
+                                    tool_call_id=c.tool_call_id,
+                                )
+                                for c in calls
+                            ]
+                        ),
+                    ]
+
+            async def paid_request(self, messages, model_settings, model_request_parameters):
                 # UTF-8 bytes of the complete history and tool schemas conservatively
                 # bound text tokens, including tool results and subsequent round trips.
                 input_bound = (
@@ -737,6 +829,8 @@ class LiveModel:
                     service=record.service,
                     model_id=record.model_id,
                 )
+                if request_check and not request_check():
+                    raise MediaRevoked()
                 owner.ledger.reserve(estimate)
                 requests.append(item)
                 # Count each newly returned payload once, not at every later round.
@@ -773,7 +867,7 @@ class LiveModel:
                     owner.ledger.settle(estimate, item)
 
         prompt = [
-            p if isinstance(p, str) else BinaryContent(data=p.data, media_type=p.media_type)
+            p if isinstance(p, (str, BinaryContent)) else BinaryContent(data=p.data, media_type=p.media_type)
             for p in parts
         ]
         limit = max(0.001, min(timeout, self.spec.timeout_seconds))
@@ -788,7 +882,7 @@ class LiveModel:
                     instructions=instructions,
                     tools=list(tools),
                     model_settings=settings,
-                    retries={"output": 1},
+                    retries={"output": 0 if max_requests == 1 else 1},
                 )
                 result = await agent.run(
                     prompt,
@@ -800,10 +894,14 @@ class LiveModel:
                 )
         except TimeoutError:
             record.status, record.error = "timeout", "TimeoutError"
+            record.failure_phase = (
+                "model_request" if requests and requests[-1].status == "cancelled" else "tool_loop"
+            )
         except asyncio.CancelledError:
             record.status, record.error, cancelled = "cancelled", "CancelledError", True
         except BudgetExceeded as exc:
             record.status, record.error = "budget", "BudgetExceeded"
+            record.failure_phase = "reservation"
             budget_error = exc
         except Exception as exc:
             record.status, record.error = "error", _redacted_error(exc)
@@ -831,25 +929,18 @@ class LiveModel:
             budget_error.record = record
             raise budget_error
         if result is None:
+            if record.error == "MediaRevoked" or "MediaRevoked" in record.error_causes:
+                record.finish_reason = "media_revoked"
+                raise ModelCallError("media_revoked", record)
+            if record.error == "UsageLimitExceeded" or "UsageLimitExceeded" in record.error_causes:
+                record.finish_reason = record.finish_reason or "framework_limit"
+                raise ModelCallError("loop_limit", record)
             raise ModelCallError(record.status, record)
         if session_out is not None:
             last = next((r for r in reversed(requests) if r.status == "ok"), None)
             session_out["messages"] = result.all_messages()
             session_out["tokens"] = (last.usage.input + last.usage.output) if last else 0
         return result.output, record
-
-    async def _call(self, record, instructions, parts, output, timeout, thinking):
-        return await self._call_tools(
-            record,
-            instructions,
-            parts,
-            timeout,
-            thinking,
-            (),
-            6,
-            8,
-            output=output,
-        )
 
 
 class NoTimeLeft(Exception):
@@ -875,9 +966,10 @@ class BoundCall:
         min_seconds: float = 5.0,
         *,
         tools: Sequence[Callable] = (),
-        max_requests: int = 6,
-        max_tool_calls: int = 8,
+        max_requests: int = ANSWER_MAX_REQUESTS,
+        max_tool_calls: int = ANSWER_MAX_TOOL_CALLS,
         parts_factory: Callable[[], Sequence[str | ImagePart]] | None = None,
+        request_check: Callable[[], bool] | None = None,
         message_history: Sequence[Any] | None = None,
         session_out: dict | None = None,
     ):
@@ -886,6 +978,7 @@ class BoundCall:
         self.thinking_level, self.min_seconds = thinking_level, min_seconds
         self.tools = tools
         self.parts_factory = parts_factory
+        self.request_check = request_check
         self.max_requests, self.max_tool_calls = max_requests, max_tool_calls
         self.message_history, self.session_out = message_history, session_out
 
@@ -901,6 +994,7 @@ class BoundCall:
                 parts,
                 budget,
                 self.thinking_level,
+                **({"request_check": self.request_check} if self.request_check else {}),
                 **(
                     {
                         "tools": self.tools,

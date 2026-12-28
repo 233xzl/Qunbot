@@ -134,7 +134,7 @@ def strategy_b(events: list[dict], anchor_id: str, depth: int = 16, follow_secon
 
 # --- strategy C -----------------------------------------------------------------------
 
-MEDIA_TYPES = frozenset({"image", "video", "file", "redacted", "json", "xml", "forward", "share"})
+MEDIA_TYPES = frozenset({"image", "video", "record", "file", "redacted", "json", "xml", "forward", "share"})
 # Asker disputes or corrects the quoted message (label only; the quote is selected anyway).
 CORRECTION = re.compile(r"不对|错了|说错|没对上|对不上|应该是|不是这样|你确定|搞错|看错")
 # Follow-up wording that keeps a conversation with the bot going even when the asker

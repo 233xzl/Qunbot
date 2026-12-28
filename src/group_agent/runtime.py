@@ -254,9 +254,12 @@ class ServeSession:
                 if name in value.models and name != "deepseek"
             }
 
+        from .web import needs_image_client
+
         same_web = (
             not reload_credentials
             and settings.web == prior.web
+            and needs_image_client(settings) == needs_image_client(prior)
             and search_models(settings) == search_models(prior)
             and settings.billing == prior.billing
             and settings.credentials == prior.credentials

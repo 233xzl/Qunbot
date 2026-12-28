@@ -31,8 +31,9 @@ def test_lightweight_uses_answer_tools_and_local_candidates_without_decider(tmp_
     def answer(messages, info):
         count.append(1)
         prompts.append(str(messages))
-        assert {t.name for t in info.function_tools} == {"web_search", "read_url"}
-        if len(count) < 3:
+        names = {t.name for t in info.function_tools}
+        assert names == ({"web_search", "read_url"} if len(count) == 1 else {"read_url"})
+        if len(count) == 1:
             return response(
                 ToolCallPart("web_search", {"query": "客观背景" + str(len(count))}, str(len(count)))
             )
@@ -57,7 +58,7 @@ def test_lightweight_uses_answer_tools_and_local_candidates_without_decider(tmp_
     assert "只查答案必需" not in prompts[0]  # static evidence policy owns the search rules
     assert not [c for c in record["calls"] if c["stage"] == "decision"]
     assert (
-        web.queries == ["客观背景1"] and record["web"]["calls"][-1]["status"] == "budget_exhausted"
+        web.queries == ["客观背景1"] and record["remaining_tools"]["search"] == 0
     )
     assert result["sent_to_qq"] == 0
 

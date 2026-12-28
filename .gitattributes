@@ -1,2 +1,7 @@
 * text=auto eol=lf
 *.cmd text eol=crlf
+
+# Keep design notes and the implementation backlog in the working tree.
+/tasklist.md export-ignore
+/AGENTS.md export-ignore
+/docs/GROUP-MEMORY.md export-ignore

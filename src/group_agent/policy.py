@@ -27,6 +27,21 @@ class RuntimeLimits:
     web_searches: int = 3
     web_reads: int = 5
     image_reads: int = 8
+    avatar_self: int = 1
+    avatar_others: int = 1
+    image_searches: int = 0
+    image_search_results: int = 5
+    send_search_image: int = 0
+    visual_search: int = 0
+    media_video: int = 0
+    media_audio: int = 0
+    media_documents: int = 0
+    media_gif: int = 0
+    media_max_mb: int = 20
+    media_video_seconds: int = 60
+    media_audio_seconds: int = 180
+    search_reserve: int = 1
+    tool_concurrency: int = 3
     tool_timeout_seconds: float = 25
     finish_reserve_seconds: float = 30  # final no-tool step (25 s) + send reserve
     # Context: history cap in messages; degraded mode keeps fewer (proposal, RUN-10).
@@ -73,10 +88,17 @@ class ToolBudget:
     """Per-run web budget (WEB-03): failures consume budget too."""
 
     def __init__(self, limits: RuntimeLimits = RuntimeLimits()):
-        self.left = {"search": limits.web_searches, "read": limits.web_reads}
+        self.left = {
+            "search": limits.web_searches,
+            "read": limits.web_reads,
+            "image": limits.image_searches,
+            "reserve": limits.search_reserve if limits.web_searches else 0,
+        }
 
     def try_consume(self, tool: str) -> bool:
         kind = "search" if tool in WEB_SEARCH_TOOLS else "read" if tool in WEB_READ_TOOLS else None
+        if tool == "image_search":
+            kind = "image"
         if tool == "short_link_expand":
             # Expansion is part of the ensuing video read, not a second read.
             return self.left["read"] > 0

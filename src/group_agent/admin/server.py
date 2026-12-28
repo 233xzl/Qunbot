@@ -736,7 +736,7 @@ def create_app(instance, *, demo=False, allowed_hosts=None, controller_options=N
     async def memory_extract(gid: str):
         extractor = getattr(controller.session, "memory_extractor", None) if controller.session else None
         if extractor is None:
-            raise ConfigError("请先启动引擎再执行提炼")
+            raise ConfigError("请先启动引擎再初始化群简介")
         return await extractor.extract_group(gid, manual=True)
 
     @app.get("/api/storage")

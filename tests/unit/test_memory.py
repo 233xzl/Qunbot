@@ -1,6 +1,5 @@
 """Stage 3 unit tests: long-term memory store, extractor, agent wiring and Admin API."""
 
-import asyncio
 import json
 
 from fastapi.testclient import TestClient
@@ -13,12 +12,10 @@ from group_agent.admin.cli import initialize
 from group_agent.admin.server import create_app
 from group_agent.config import ConfigError, MemorySpec, ModelCredentials, ModelSpec, Settings
 from group_agent.config_service import ConfigService, load_bundle
-from group_agent.contracts import Message
 from group_agent.live_agent import LiveAgent, LiveConfig
-from group_agent.memory import MemoryExtractor, MemoryStore
+from group_agent.memory import MemoryStore
 from group_agent.models import Ledger
 from group_agent.replay.runner import run_case
-from group_agent.store import Store
 
 
 def _text(t):
@@ -122,128 +119,6 @@ def test_memory_store_locks_manual_notes_and_fact_pruning(tmp_path):
         assert ms.list_member_profiles("G1") == []
     finally:
         ms.close()
-
-
-def test_memory_extractor_anonymizes_and_respects_thresholds_and_budget(tmp_path):
-    store = Store(tmp_path / "agent.sqlite3")
-    ms = MemoryStore(tmp_path / "memory.sqlite3")
-    now = 1_700_000_000.0
-    try:
-        for i in range(6):
-            uid = "88881111" if i % 2 == 0 else "99992222"
-            name = "阿伟" if uid == "88881111" else "小陈"
-            store.ingest(
-                Message("BOT", "G1", f"m{i}", uid, (_text(f"周末一起打APEX 第{i}局"),)),
-                platform_time=int(now + i),
-                received_at=now + i,
-                sender_name=name,
-            )
-
-        seen_prompts: list[str] = []
-
-        def extractor_model(spec, settings):
-            payload = {
-                "group_summary": "经常组排开黑的游戏闲聊群",
-                "group_topics": "APEX、动漫",
-                "group_style_notes": "喜欢互相调侃",
-                "members": [
-                    {
-                        "member_ref": "M1", "summary": "喜欢打APEX", "tags": "APEX",
-                        "basis": "observation", "evidence_refs": ["E1"],
-                    },
-                ],
-                "new_facts": [
-                    {"category": "event", "member_ref": "M1", "content": "周末约了88881111组排",
-                     "evidence_refs": ["E1"]}
-                ],
-            }
-
-            def fn(messages, info):
-                for m in messages:
-                    for p in getattr(m, "parts", []):
-                        c = getattr(p, "content", None)
-                        if isinstance(c, str):
-                            seen_prompts.append(c)
-                        elif isinstance(c, list):
-                            seen_prompts.extend(x for x in c if isinstance(x, str))
-                mode = getattr(info.model_request_parameters, "output_mode", "text")
-                if info.output_tools and mode == "tool":
-                    return ModelResponse(
-                        parts=[ToolCallPart(info.output_tools[0].name, payload)],
-                        usage=RequestUsage(input_tokens=100, output_tokens=50),
-                    )
-                return ModelResponse(
-                    parts=[TextPart(json.dumps(payload, ensure_ascii=False))],
-                    usage=RequestUsage(input_tokens=100, output_tokens=50),
-                )
-
-            return FunctionModel(fn, profile=ModelProfile(supports_json_schema_output=True))
-
-        spec_g = _model_spec("gemini")
-        settings = Settings(
-            bot_id="BOT",
-            models={"gemini": spec_g, "deepseek": _model_spec("deepseek")},
-            model_roles={"answer": "gemini", "fallback": "deepseek", "memory": "gemini"},
-            memory=MemorySpec(enabled=True, min_messages=5, interval_minutes=60, daily_cost_cny=1.0),
-        )
-        extractor = MemoryExtractor(
-            store=store,
-            memory=ms,
-            settings_getter=lambda: settings,
-            ledger=Ledger(10.0),
-            clock=lambda: now + 100,
-            model_builder=extractor_model,
-        )
-
-        # Below min_messages check: temporarily raise min_messages -> skipped.
-        high_thresh = Settings(
-            bot_id="BOT",
-            models=settings.models,
-            model_roles=settings.model_roles,
-            memory=MemorySpec(enabled=True, min_messages=50, interval_minutes=60, daily_cost_cny=1.0),
-        )
-        extractor.settings_getter = lambda: high_thresh
-        res_skip = asyncio.run(extractor.extract_group("G1", manual=False))
-        assert res_skip["status"] == "below_min_messages"
-
-        # Restore threshold=5 and run periodic extraction.
-        extractor.settings_getter = lambda: settings
-        res = asyncio.run(extractor.extract_group("G1", manual=False))
-        assert res["ok"] is True and res["processed"] == 6 and res["facts_added"] == 1
-        assert seen_prompts
-        joined = "\n".join(seen_prompts)
-        assert "88881111" not in joined and "99992222" not in joined
-        assert joined.count("M1 [群友：阿伟]") == 1
-
-        prof = ms.get_group_profile("G1")
-        assert prof is None  # six messages cannot establish the permanent background
-        members = ms.list_member_profiles("G1")
-        assert len(members) == 1 and members[0]["user_id"] == "88881111"
-        assert members[0]["display_name"] == "阿伟"
-        facts = ms.list_facts("G1")
-        # Raw user_id inside extracted fact is masked.
-        assert len(facts) == 1 and "88881111" not in facts[0]["content"]
-        assert ms.extraction_status("G1")["last_seq"] == 6
-
-        # Budget cap check: add one new message and insert usage_ledger row reaching daily cap.
-        store.ingest(
-            Message("BOT", "G1", "m6", "88881111", (_text("再来一局"),)),
-            platform_time=int(now + 10),
-            received_at=now + 10,
-            sender_name="阿伟",
-        )
-        from group_agent.memory import _cn_day
-
-        with store.con:
-            store.con.execute(
-                "INSERT INTO usage_ledger(day,created_at,provider,model,task,cost_cny) VALUES (?,?,?,?,?,?)",
-                (_cn_day(now + 100), now + 100, "gemini", "fake-gemini", "memory_extract", 2.0),
-            )
-        res_cap = asyncio.run(extractor.extract_group("G1", manual=True))
-        assert res_cap["status"] == "budget_capped"
-    finally:
-        ms.close()
-        store.close()
 
 
 def test_live_agent_injects_neutralized_memory_and_calls_search_tool(tmp_path):

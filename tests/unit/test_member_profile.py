@@ -201,9 +201,70 @@ async def test_answer_tool_corrects_self_and_next_request_reads_fresh_value(
             "replaces",
             "old_tag",
             "new_tag",
+            "member_ref",
         }
         assert replies == ["M1：喜欢绘画", "已更新本群提问人的画像。", "M1：现在学摄影"]
         assert session_detail(h, "first")["id"] != session_detail(h, "next")["id"]
+    finally:
+        await h.orch.aclose()
+        h.store.close()
+
+
+@pytest.mark.parametrize("case", ["ok", "recall", "blocked", "foreign", "bystander", "fallback"])
+def test_update_requires_own_interaction_in_this_attempt(memory, case):
+    previous = Message("BOT", "G1", "old", "other", (
+        {"type": "text", "data": {"text": "怎么调试这块开发板？"}},
+    ))
+    t = writer(memory, policy=lambda: frozenset({"other"}) if case == "blocked" else frozenset())
+    t.prior_question = lambda uid, mid: previous if mid == "old" and case != "recall" else None
+    speakers = {"U2": "同名", "other": "同名#2"}
+    t.bind(speakers, "U2", prior_questions=() if case == "bystander" else (("other", "old"),))
+    if case == "fallback":
+        t.bind(speakers, "U2")
+    t.get_member_profile(["M1", "M2"])
+    quote = "改学摄影" if case == "foreign" else "调试这块开发板"
+    t.update_member_profile(quote, "似乎在学习嵌入式开发", member_ref="M2")
+    assert bool(memory.get_members("G1", ["other"])) == (case == "ok")
+    assert memory.get_members("G1", ["U2"])[0]["summary"] == "喜欢绘画"
+
+
+async def test_live_followup_can_record_observation_about_previous_asker(tmp_path, memory):
+    h = Harness(limits=QUICK)
+    h.orch.clock = h.intake.clock = h.usage.clock = lambda: BASE
+    h.orch._base_settings = replace(
+        h.settings, memory=MemorySpec(enabled=True), session=SessionSpec(enabled=True)
+    )
+    prompts, results = [], []
+
+    async def answer(messages, info):
+        returned = [p.content for p in messages[-1].parts if isinstance(p, ToolReturnPart)]
+        if not returned:
+            prompts.append(prompt_text(messages[-1]))
+            part = TextPart("可以") if len(prompts) == 1 else ToolCallPart(
+                "get_member_profile", {"member_ref": "M1"}
+            )
+        else:
+            results.extend(returned)
+            part = ToolCallPart("update_member_profile", {
+                "member_ref": "M1", "evidence": "用光怎么调整", "summary": "最近在学习摄影用光"
+            }) if len(results) == 1 else TextPart("收到")
+        return ModelResponse(parts=[part], usage=USAGE)
+
+    cfg = live_config(
+        tmp_path, lambda: FunctionModel(answer), lambda: decision_model(),
+        decision_mode="lightweight", answer_tools=True, memory=memory,
+    )
+    cfg.knowledge = None
+    h.orch.agent = LiveAgent(h.orch, cfg)
+    try:
+        for mid, uid, question in [("a", "U3", "拍人像用光怎么调整"), ("b", "U2", "那逆光呢")]:
+            h.feed(ev(mid, user=uid, text=question, t=BASE))
+            await h.settle()
+            assert h.runs()[mid]["state"] == "succeeded"
+        assert "本轮可更新成员：M1、M2" in prompts[-1]
+        assert results[-1] == "已更新 M1 的画像。"
+        assert memory.get_members("G1", ["U3"])[0]["summary"] == "最近在学习摄影用光"
+        assert memory.get_members("G1", ["U2"])[0]["summary"] == "喜欢绘画"
     finally:
         await h.orch.aclose()
         h.store.close()
