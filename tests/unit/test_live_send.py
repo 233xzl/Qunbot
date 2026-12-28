@@ -442,6 +442,47 @@ def test_sender_final_check_refuses_ids_and_account_numbers():
     assert {store.outbound(r)["state"] for r in out} == {"failed"}
 
 
+def test_sender_final_check_allows_urls_with_hashes_and_refuses_explicit_secrets():
+    async def scenario():
+        store = Store()
+        access = AccessPolicy(AccessSnapshot("BOT", "OWNER"))
+        channel = FakeChannel()
+        sender = LiveSender(channel, store, access)
+        allowed = {
+            "wx": (
+                "给你找了张猫图 http://mp.weixin.qq.com/s?__biz=MzA0MDAwMDAwMA=="
+                "&mid=1000000001&idx=1&sn=0123456789abcdef0123456789abcdef"
+            ),
+            "sha": "提交见 https://github.com/org/repo/commit/0123456789abcdef0123456789abcdef01234567",
+            "slug": "文档 https://example.org/some-very-long-article-slug-over-forty-characters",
+        }
+        refused = {
+            "sk": ("用这个 sk-abcdefgh1234567890", "contains_secret_like"),
+            "bearer": ("Authorization: Bearer abcdefgh1234567890", "contains_secret_like"),
+            "kv": ("https://example.org/?api_key=0123456789abcdef", "contains_secret_like"),
+            "id_url": ("https://example.org/u/12345678", "contains_id"),
+        }
+        sent_out, refused_out = {}, {}
+        for run_id, text in allowed.items():
+            m = Message("BOT", "G1", f"q{run_id}", "12345678", ())
+            seq, _ = store.ingest(m, BASE, BASE)
+            store.create_run(run_id, seq, m, state="running", cost_mode="normal", now=BASE)
+            store.outbound_enqueue(run_id, "answer", m, text, BASE, mode="live_send")
+            sent_out[run_id] = (await sender.deliver(run_id)).status
+        for run_id, (text, _) in refused.items():
+            m = Message("BOT", "G1", f"q{run_id}", "12345678", ())
+            seq, _ = store.ingest(m, BASE, BASE)
+            store.create_run(run_id, seq, m, state="running", cost_mode="normal", now=BASE)
+            store.outbound_enqueue(run_id, "answer", m, text, BASE, mode="live_send")
+            refused_out[run_id] = (await sender.deliver(run_id)).error_kind
+        return sent_out, refused_out, {k: v for k, (_, v) in refused.items()}, channel
+
+    sent_out, refused_out, expected_refused, channel = asyncio.run(scenario())
+    assert sent_out == {"wx": "sent", "sha": "sent", "slug": "sent"}
+    assert refused_out == expected_refused
+    assert len(channel.calls) == 3
+
+
 def test_long_answers_are_cut_to_one_message():
     long = ("这是一句很长的解释。" * 300).strip()
     text, cut = fit_message_text(long)

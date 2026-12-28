@@ -2,7 +2,7 @@
 
 Qunbot 是一个 QQ 群聊机器人后端，支持 OneBot v11 和 Milky。Qunbot 负责群聊上下文、模型调用、搜索、显式教学和回复发送。每个群可以继承全局配置，也可以单独指定人设、模型和每日预算。
 
-当前包版本为 **0.9.0**。运行 `uv run --locked qunbot --version` 可查看本地版本号。
+当前包版本为 **0.9.1**。运行 `uv run --locked qunbot --version` 可查看本地版本号。
 
 [部署 WebUI](#一条命令部署-webui) · [接入 QQ](#接入-qq) · [后台升级](#后台部署与升级) · [更新日志](CHANGELOG.md)
 

@@ -14,8 +14,6 @@ _SECRET = re.compile(
     r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}"
     r"|Bearer\s+[A-Za-z0-9._~+/=-]{16,}"
     r"|(?i:api[_-]?key|access[_-]?token|secret[_-]?key|password)\s*[:=]"
-    r"|(?<![A-Za-z0-9])[A-Fa-f0-9]{32,}(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9+_-])[A-Za-z0-9+_-]{40,}(?![A-Za-z0-9+_-])"
 )
 
 

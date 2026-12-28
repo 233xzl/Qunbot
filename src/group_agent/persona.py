@@ -46,7 +46,7 @@ def for_tools(template: str, tools: set[str]) -> str:
     if "image_search" in tools:
         template += "\n用户要求搜图时用 image_search。只提交必要关键词和指定图片编号。用 read_images 比对后再核对来源，区分相似图、转载页和原出处。"
     if "select_image" in tools:
-        template += "\n明确要求发图时用 select_image 选一张看过的图，回复中附来源页，失败时提供链接。"
+        template += "\n明确要求发图时用 select_image 选一张看过的图。"
     if "read_attachment" in tools:
         template += "\n根据本题编号用 read_attachment 查看指定附件。读动图传图片编号。"
     if tools.intersection({"read_attachment", "image_search", "get_avatar"}):

@@ -424,7 +424,7 @@ class MediaTools:
         return {"candidates": result, "note": "候选按相似性检索，转载页不能证明原作者。"}
 
     async def select_image(self, image_id: str):
-        """仅在用户明确要求发图时选取一张已经查看的检索候选，随最终回复发送。回复中注明来源。"""
+        """仅在用户明确要求发图时选取一张已经查看的检索候选，随最终回复发送。"""
         entry = self.catalog.get(image_id, {})
         async with self.lock("outgoing"):
             if (
@@ -454,9 +454,7 @@ class MediaTools:
                         raise MediaUnavailable("unavailable")
             except Exception:
                 self.track("select_image", "unavailable")
-                return "无法发送，请提供来源页。" + neutralize(
-                    entry["page"], single_line=True, limit=1000
-                )
+                return "无法发送该候选图。"
             self.outgoing = SelectedImage(data, allowed)
             self.track("select_image", "selected")
             return "已选中，将随最终回答发送。"

@@ -167,6 +167,7 @@ async def test_image_search_scoped_references_preview_and_revocation():
     await session.prefetch([tag], False)
     session.loaded[tag] = "normal"
     entry = session.catalog[tag]
+    assert await session.select_image(tag) == "无法发送该候选图。"
     entry["viewed"] = entry["raw_bytes"]
     assert "选中" in await session.select_image(tag)
     assert session.outgoing.permitted() and session.outgoing.data == entry["viewed"]
@@ -499,7 +500,13 @@ async def test_permissions_can_stop_submission_after_file_read():
 
 
 async def test_no_send_is_separate_from_search():
+    from group_agent.persona import ANSWER_INSTRUCTIONS, for_tools
+
     limits = RuntimeLimits(image_searches=2, send_search_image=1)
     session = media("帮我搜图，别发图，只要链接", limits, make_tool(None))
     assert session.search_intent and not session.send_intent
     assert not media("评价我的头像", limits).upload_intent
+    bound = for_tools(ANSWER_INSTRUCTIONS, {"image_search", "select_image", "read_images"})
+    assert "明确要求发图时用 select_image 选一张看过的图。" in bound
+    assert "附来源页" not in bound and "提供链接" not in bound
+    assert "注明来源" not in (session.select_image.__doc__ or "")
