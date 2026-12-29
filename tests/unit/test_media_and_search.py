@@ -287,7 +287,6 @@ def pdf():
 
 
 def test_native_media_and_gif_boundaries():
-    import av
     import pysilk
 
     limits = RuntimeLimits(media_audio=1, media_documents=1, media_video=1, media_gif=1)
@@ -306,6 +305,16 @@ def test_native_media_and_gif_boundaries():
         f, "GIF", save_all=True, append_images=[Image.new("RGB", (32, 32), "green")], duration=200
     )
     assert [n for n, _ in gif_frames(f.getvalue(), limits)] == [0, 200]
+    video = sample_video()
+    assert parse_attachment(video, "video", limits).mime == "video/mp4"
+    with pytest.raises(MediaUnavailable, match="duration"):
+        parse_attachment(video, "video", replace(limits, media_video_seconds=1))
+
+
+def sample_video():
+    import av
+
+    img = Image.new("RGB", (32, 32), "blue")
     f = io.BytesIO()
     with av.open(f, mode="w", format="mp4") as writer:
         stream = writer.add_stream("mpeg4", rate=1)
@@ -313,9 +322,79 @@ def test_native_media_and_gif_boundaries():
         for frame in [av.VideoFrame.from_image(img), av.VideoFrame.from_image(img), None]:
             for packet in stream.encode(frame):
                 writer.mux(packet)
-    assert parse_attachment(f.getvalue(), "video", limits).mime == "video/mp4"
-    with pytest.raises(MediaUnavailable, match="duration"):
-        parse_attachment(f.getvalue(), "video", replace(limits, media_video_seconds=1))
+    return f.getvalue()
+
+
+async def test_gemini_attachment_round_trip(monkeypatch):
+    """Exercise Google request validation and serialization before the mocked HTTP boundary."""
+    from google import genai
+    from google.genai import types
+    from pydantic_ai import Agent, ToolReturn
+    from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.providers.google_cloud import GoogleCloudProvider
+
+    from group_agent.attachments import Attachment
+    from group_agent.models import _input_token_bound
+
+    client = genai.Client(vertexai=True, api_key="offline-test")
+    model = GoogleModel("gemini-helium", provider=GoogleCloudProvider(client=client))
+    requests = []
+    samples = [
+        parse_attachment(sample_video(), "video", RuntimeLimits(media_video=1)),
+        Attachment(b"audio", "audio/wav", 1400),
+        Attachment(pdf(), "application/pdf", 1600),
+        Attachment(picture(), "image/png", 1500),
+    ]
+
+    async def read_attachment():
+        return ToolReturn(return_value="ok", content=[sample.binary() for sample in samples])
+
+    async def transport(method, path, body, options):
+        requests.append(body)
+        part = (
+            {"functionCall": {"name": "read_attachment", "args": {}}}
+            if len(requests) == 1
+            else {"text": "done"}
+        )
+        result = {
+            "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}]
+        }
+        return types.HttpResponse(headers={}, body=json.dumps(result))
+
+    monkeypatch.setattr(client._api_client, "async_request", transport)
+    try:
+        result = await Agent(model, tools=[read_attachment]).run("Read the attachments")
+    finally:
+        await client.aio.aclose()
+        client.close()
+
+    assert result.output == "done" and len(requests) == 2
+    parts = [p for content in requests[1]["contents"] for p in content["parts"]]
+    assert not any("videoMetadata" in p or "video_metadata" in p for p in parts)
+    assert "qunbot_tokens" not in json.dumps(requests)
+    inline = [p["inlineData"] for p in parts if "inlineData" in p]
+    assert [
+        (p.get("mimeType") or p["mime_type"], base64.urlsafe_b64decode(p["data"])) for p in inline
+    ] == [(a.mime, a.content) for a in samples]
+    for sample in samples[:3]:
+        assert _input_token_bound(sample.binary()) == sample.tokens
+
+
+async def test_google_request_validation_releases_reservation():
+    from google.genai import types
+    from test_model_tools import tool_model
+
+    def fail_before_http(messages, info):
+        types._GenerateContentParameters.model_validate(
+            {"contents": [{"parts": [{"video_metadata": {"qunbot_tokens": 123}}]}]}
+        )
+
+    model = tool_model(fail_before_http)
+    with pytest.raises(ModelCallError) as err:
+        await model.generate("answer", "test", ["input"], 10)
+    assert err.value.record.failure_phase == "request_validation"
+    assert err.value.record.usage.requests == 0
+    assert model.ledger.spent == model.ledger.pending == 0
 
 
 async def test_published_group_media_overrides_and_rollback(tmp_path):

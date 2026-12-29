@@ -439,7 +439,11 @@ def _input_token_bound(value: Any) -> int:
     from pydantic_ai import BinaryContent
 
     if isinstance(value, BinaryContent) and not value.media_type.startswith("image/"):
-        return (value.vendor_metadata or {}).get("qunbot_tokens", max(20000, len(value.data)))
+        from .attachments import AttachmentContent
+
+        if isinstance(value, AttachmentContent):
+            return value.token_bound
+        return max(20000, len(value.data))
     if isinstance(value, (BinaryContent, ImagePart)):
         # Keep the existing conservative visual allowance, independent of PNG/JPEG
         # compression. Counting repr(binary) charged the same image a second time.
@@ -854,8 +858,19 @@ class LiveModel:
                     item.usage.requests = 1
                     raise
                 except Exception as exc:
+                    from pydantic import ValidationError
+
                     item.status, item.error = "error", _redacted_error(exc)
                     item.error_causes = _error_causes(exc)
+                    # The Google SDK validates this input model before any HTTP request.
+                    # Response validation failures may still have incurred a charge.
+                    if (
+                        owner.google
+                        and isinstance(exc, ValidationError)
+                        and exc.title == "_GenerateContentParameters"
+                    ):
+                        item.failure_phase = "request_validation"
+                        raise
                     item.failure_phase = "model_request"
                     # Unknown provider failures may occur after generation has begun.
                     item.cost_cny = estimate
@@ -907,7 +922,9 @@ class LiveModel:
             record.status, record.error = "error", _redacted_error(exc)
             record.error_causes = _error_causes(exc)
             record.failure_phase = (
-                "model_request" if requests and requests[-1].status == "error" else "tool_loop"
+                requests[-1].failure_phase
+                if requests and requests[-1].status == "error"
+                else "tool_loop"
             )
         finally:
             record.latency_s = time.perf_counter() - started

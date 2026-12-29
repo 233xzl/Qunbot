@@ -7,11 +7,13 @@ from dataclasses import dataclass
 import io
 import math
 from pathlib import PurePosixPath
+from urllib.parse import urljoin, urlsplit
 import wave
 from zipfile import ZipFile
 
+from pydantic_ai import BinaryContent
+
 from .media import ImageSourcePolicy, MediaUnavailable, httpx_download
-from urllib.parse import urljoin, urlsplit
 
 QQ_HOSTS = (
     "nt.qq.com.cn",
@@ -28,18 +30,23 @@ OFFICE = {
 }
 
 
+class AttachmentContent(BinaryContent):
+    """Keep the reservation local. Google maps vendor_metadata to videoMetadata."""
+
+    __slots__ = ("token_bound",)
+    token_bound: int
+
+
 @dataclass(frozen=True)
 class Attachment:
     content: bytes
     mime: str
     tokens: int
 
-    def binary(self):
-        from pydantic_ai import BinaryContent
-
-        return BinaryContent(
-            self.content, media_type=self.mime, vendor_metadata={"qunbot_tokens": self.tokens}
-        )
+    def binary(self) -> AttachmentContent:
+        part = AttachmentContent(self.content, media_type=self.mime)
+        part.token_bound = self.tokens
+        return part
 
 
 async def download_qq(url, cap, hosts=QQ_HOSTS):
